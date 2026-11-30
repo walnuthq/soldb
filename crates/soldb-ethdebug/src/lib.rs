@@ -47,7 +47,7 @@ pub use artifacts::{
 pub use errors::{error_abis, load_error_abis, parse_error_abis, ErrorAbi, ErrorRegistry};
 pub use events::{
     event_abis, event_signature, event_topic, parse_event_abis, DecodedEvent, DecodedEventArg,
-    EventAbi, EventParam, EventRegistry, EventRegistryEntry,
+    EventAbi, EventEmitter, EventParam, EventRegistry, EventRegistryEntry,
 };
 pub use metadata::{
     parse_compilation_sources, parse_ethdebug_spec, parse_multi_contract_spec,

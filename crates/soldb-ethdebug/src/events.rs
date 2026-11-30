@@ -2,7 +2,8 @@
 //!
 //! An [`EventRegistry`] is built from the event entries of one or more contract ABIs and
 //! keyed by topic hash, so a log can be matched and its indexed and non-indexed
-//! arguments decoded back into typed values.
+//! arguments decoded back into typed values. Contracts share topics, so the registry
+//! keeps every declaration and decodes a log with the one its emitter made.
 //!
 //! Log payloads come from the chain and are not trusted. Offsets and lengths read out of
 //! event data are validated and their arithmetic is checked: an unchecked offset wraps in
@@ -55,30 +56,67 @@ pub struct DecodedEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRegistryEntry {
+    /// The contract whose ABI declares the event.
     pub contract_name: Option<String>,
+    /// The address that contract was loaded for, when the user gave one.
+    pub address: Option<String>,
     pub topic: String,
     pub signature: String,
     pub event: EventAbi,
 }
 
+/// What is known about the code that emitted a log.
+///
+/// A topic hash covers an event's name and parameter types, not the contract declaring
+/// it, the parameter names, or which parameters are indexed. Every ERC-20 token declares
+/// the same `Transfer`, so the topic alone never says which contract a log belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventEmitter<'a> {
+    /// Nothing says whose code emitted the log.
+    Unknown,
+    /// The address the emitting code is loaded for.
+    Address(&'a str),
+    /// The loaded contract whose code emitted the log, and the address it was loaded
+    /// for when it has one.
+    Contract {
+        name: &'a str,
+        address: Option<&'a str>,
+    },
+}
+
+/// Every declaration of every loaded ABI, by topic hash, in the order loaded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventRegistry {
-    entries: BTreeMap<String, EventRegistryEntry>,
+    entries: BTreeMap<String, Vec<EventRegistryEntry>>,
 }
 
 impl EventRegistry {
+    /// Adds a declaration that no address is known for.
     pub fn insert(&mut self, contract_name: Option<String>, event: EventAbi) -> SoldbResult<()> {
+        self.insert_at(None, contract_name, event)
+    }
+
+    /// Adds the declaration of `event` by the contract loaded for `address`. Declarations
+    /// of the same topic by other contracts are kept beside it.
+    pub fn insert_at(
+        &mut self,
+        address: Option<&str>,
+        contract_name: Option<String>,
+        event: EventAbi,
+    ) -> SoldbResult<()> {
         let signature = event_signature(&event);
         let topic = event_topic(&event);
-        self.entries.insert(
-            topic.clone(),
-            EventRegistryEntry {
-                contract_name,
-                topic,
-                signature,
-                event,
-            },
-        );
+        let entry = EventRegistryEntry {
+            contract_name,
+            address: address.map(str::to_ascii_lowercase),
+            topic: topic.clone(),
+            signature,
+            event,
+        };
+        let declarations = self.entries.entry(topic).or_default();
+        if !declarations.contains(&entry) {
+            declarations.push(entry);
+        }
         Ok(())
     }
 
@@ -86,11 +124,80 @@ impl EventRegistry {
         self.entries.is_empty()
     }
 
-    pub fn decode_log(&self, topics: &[String], data: &str) -> Option<DecodedEvent> {
+    /// Decodes a log with the declaration of the contract that emitted it, and names
+    /// that contract.
+    ///
+    /// When the emitter is unknown, is not loaded, or does not declare the event, the
+    /// log is decoded with the first declaration of another loaded ABI that fits it,
+    /// and carries no contract name: the topic fixes the event's name and types, but
+    /// the declaration is borrowed, and so are its parameter names.
+    pub fn decode_log(
+        &self,
+        emitter: EventEmitter<'_>,
+        topics: &[String],
+        data: &str,
+    ) -> Option<DecodedEvent> {
         let topic = topics.first()?.to_ascii_lowercase();
-        let entry = self.entries.get(&topic)?;
-        decode_event(entry, topics, data).ok()
+        let declarations = self.entries.get(&topic)?;
+        let own = declarations
+            .iter()
+            .filter(|entry| entry.declared_by(emitter))
+            .collect::<Vec<_>>();
+        // Two contracts loaded for one address, as programs told apart by code hash are,
+        // leave the emitter undecided unless the caller named it.
+        let decided = own
+            .windows(2)
+            .all(|pair| pair[0].contract_name == pair[1].contract_name);
+        if decided {
+            let decoded = own
+                .iter()
+                .find_map(|entry| decode_event(entry, topics, data).ok());
+            if decoded.is_some() {
+                return decoded;
+            }
+        }
+        declarations
+            .iter()
+            .find_map(|entry| decode_event(entry, topics, data).ok())
+            .map(|decoded| DecodedEvent {
+                contract_name: None,
+                ..decoded
+            })
     }
+}
+
+impl EventRegistryEntry {
+    /// Whether this is the emitter's own declaration.
+    fn declared_by(&self, emitter: EventEmitter<'_>) -> bool {
+        match emitter {
+            EventEmitter::Unknown => false,
+            EventEmitter::Address(address) => self
+                .address
+                .as_deref()
+                .is_some_and(|own| same_address(own, address)),
+            EventEmitter::Contract { name, address } => {
+                self.contract_name.as_deref() == Some(name)
+                    && match (self.address.as_deref(), address) {
+                        (Some(own), Some(address)) => same_address(own, address),
+                        _ => true,
+                    }
+            }
+        }
+    }
+}
+
+/// Addresses are user input on one side and a node's on the other: compare them without
+/// their prefix and whatever their case.
+fn same_address(left: &str, right: &str) -> bool {
+    let (left, right) = (digits(left), digits(right));
+    !left.is_empty() && left.eq_ignore_ascii_case(right)
+}
+
+fn digits(address: &str) -> &str {
+    address
+        .strip_prefix("0x")
+        .or_else(|| address.strip_prefix("0X"))
+        .unwrap_or(address)
 }
 
 pub fn parse_event_abis(input: &str) -> SoldbResult<Vec<EventAbi>> {
@@ -217,6 +324,16 @@ fn decode_event(
             ty: canonical_event_type(input),
             value,
         });
+    }
+    // The topic hash does not cover which parameters are indexed. A log with more topics
+    // than the declaration has indexed parameters was emitted under another declaration.
+    if next_topic != topics.len() {
+        return Err(SoldbError::Message(format!(
+            "Event {} declares {} indexed parameters, but the log has {} topics after the first",
+            entry.event.name,
+            next_topic - 1,
+            topics.len().saturating_sub(1)
+        )));
     }
 
     Ok(DecodedEvent {
@@ -568,7 +685,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_signature, event_topic, parse_event_abis, EventRegistry};
+    use super::{event_signature, event_topic, parse_event_abis, EventEmitter, EventRegistry};
     use serde_json::json;
 
     const BALANCE_UPDATED_ABI: &str = r#"[
@@ -657,7 +774,9 @@ mod tests {
         // wrapped end offset that produced a reversed slice range.
         let data = format!("0x{:064x}{}{}", 32u64, "0".repeat(48), "f".repeat(16));
 
-        assert!(registry.decode_log(&[topic], &data).is_none());
+        assert!(registry
+            .decode_log(EventEmitter::Unknown, &[topic], &data)
+            .is_none());
     }
 
     #[test]
@@ -667,7 +786,9 @@ mod tests {
         // `Value`s up front is an immediate multi-terabyte allocation.
         let data = format!("0x{:064x}{:064x}", 32u64, 1u64 << 40);
 
-        assert!(registry.decode_log(&[topic], &data).is_none());
+        assert!(registry
+            .decode_log(EventEmitter::Unknown, &[topic], &data)
+            .is_none());
     }
 
     #[test]
@@ -676,7 +797,7 @@ mod tests {
         let data = format!("0x{:064x}{:064x}{:064x}{:064x}", 32u64, 2u64, 7u64, 8u64);
 
         let decoded = registry
-            .decode_log(&[topic], &data)
+            .decode_log(EventEmitter::Unknown, &[topic], &data)
             .expect("decode dynamic array");
 
         assert_eq!(decoded.args[0].value, json!([7, 8]));
@@ -710,8 +831,12 @@ mod tests {
             "0".repeat(24)
         );
         let data = format!("0x{:064x}", 99);
+        let emitter = EventEmitter::Contract {
+            name: "TestContract",
+            address: None,
+        };
         let decoded = registry
-            .decode_log(&[topic, user], &data)
+            .decode_log(emitter, &[topic, user], &data)
             .expect("decode event");
 
         assert_eq!(decoded.contract_name.as_deref(), Some("TestContract"));
@@ -776,7 +901,11 @@ mod tests {
         );
 
         let decoded = registry
-            .decode_log(&[topic, sender, indexed_tag_hash.clone()], data)
+            .decode_log(
+                EventEmitter::Unknown,
+                &[topic, sender, indexed_tag_hash.clone()],
+                data,
+            )
             .expect("decode dynamic event");
 
         assert_eq!(
@@ -802,5 +931,171 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].inputs[0].name, "user");
+    }
+
+    const DAI: &str = "0x6b175474e89094c44da98b954eedeac495271d0f";
+    const DEBT: &str = "0x00000000000000000000000000000000000000d1";
+    const OTHER: &str = "0x00000000000000000000000000000000000000ee";
+
+    fn transfer_abi(from: &str, to: &str, value: &str, value_indexed: bool) -> String {
+        json!([{
+            "type": "event",
+            "name": "Transfer",
+            "inputs": [
+                {"name": from, "type": "address", "indexed": true},
+                {"name": to, "type": "address", "indexed": true},
+                {"name": value, "type": "uint256", "indexed": value_indexed}
+            ]
+        }])
+        .to_string()
+    }
+
+    /// `Dai` and `DebtToken` declare one `Transfer` topic under different parameter
+    /// names, `DebtToken` loaded last.
+    fn two_tokens() -> (EventRegistry, Vec<String>, String) {
+        let mut registry = EventRegistry::default();
+        let mut topic = String::new();
+        for (address, name, abi) in [
+            (DAI, "Dai", transfer_abi("src", "dst", "wad", false)),
+            (
+                DEBT,
+                "DebtToken",
+                transfer_abi("from", "to", "value", false),
+            ),
+        ] {
+            let event = parse_event_abis(&abi).expect("parse abi").remove(0);
+            topic = event_topic(&event);
+            registry
+                .insert_at(Some(address), Some(name.to_owned()), event)
+                .expect("insert event");
+        }
+        let topics = vec![topic, format!("0x{:064x}", 1), format!("0x{:064x}", 2)];
+        (registry, topics, format!("0x{:064x}", 30))
+    }
+
+    fn arg_names(decoded: &super::DecodedEvent) -> Vec<&str> {
+        decoded.args.iter().map(|arg| arg.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_shared_event_is_decoded_with_its_emitters_declaration() {
+        let (registry, topics, data) = two_tokens();
+
+        // Each contract's log carries its own name and its own parameter names, whichever
+        // was loaded last, and however the address is spelled.
+        let dai = registry
+            .decode_log(EventEmitter::Address(&DAI.to_uppercase()), &topics, &data)
+            .expect("decode Dai log");
+        assert_eq!(dai.contract_name.as_deref(), Some("Dai"));
+        assert_eq!(arg_names(&dai), ["src", "dst", "wad"]);
+
+        let debt = registry
+            .decode_log(EventEmitter::Address(DEBT), &topics, &data)
+            .expect("decode DebtToken log");
+        assert_eq!(debt.contract_name.as_deref(), Some("DebtToken"));
+        assert_eq!(arg_names(&debt), ["from", "to", "value"]);
+
+        // The code a proxy runs through `DELEGATECALL` is named by the caller, at an
+        // address that is not the log's.
+        let by_name = registry
+            .decode_log(
+                EventEmitter::Contract {
+                    name: "Dai",
+                    address: Some(DAI),
+                },
+                &topics,
+                &data,
+            )
+            .expect("decode by contract");
+        assert_eq!(by_name.contract_name.as_deref(), Some("Dai"));
+        assert_eq!(arg_names(&by_name), ["src", "dst", "wad"]);
+    }
+
+    #[test]
+    fn a_borrowed_declaration_decodes_without_naming_a_contract() {
+        let (registry, topics, data) = two_tokens();
+
+        // An emitter that is not loaded, one that is unknown, and a loaded contract at
+        // another address than the one its declaration was loaded for.
+        for emitter in [
+            EventEmitter::Address(OTHER),
+            EventEmitter::Address(""),
+            EventEmitter::Unknown,
+            EventEmitter::Contract {
+                name: "Dai",
+                address: Some(OTHER),
+            },
+            EventEmitter::Contract {
+                name: "Unrelated",
+                address: Some(DAI),
+            },
+        ] {
+            let decoded = registry
+                .decode_log(emitter, &topics, &data)
+                .expect("decode borrowed");
+            assert_eq!(decoded.contract_name, None, "{emitter:?}");
+            assert_eq!(decoded.event, "Transfer", "{emitter:?}");
+            assert_eq!(decoded.args[2].value, 30, "{emitter:?}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_with_other_indexed_parameters_is_not_used() {
+        // An ERC-721 `Transfer` has the ERC-20 topic and indexes the third parameter.
+        let (mut registry, topics, data) = two_tokens();
+        let nft = parse_event_abis(&transfer_abi("from", "to", "tokenId", true))
+            .expect("parse abi")
+            .remove(0);
+        registry
+            .insert_at(Some(OTHER), Some("Nft".to_owned()), nft)
+            .expect("insert event");
+
+        // A fungible transfer from the NFT's address does not fit its declaration, so
+        // another's is borrowed and the line names no contract.
+        let fungible = registry
+            .decode_log(EventEmitter::Address(OTHER), &topics, &data)
+            .expect("decode fungible log");
+        assert_eq!(fungible.contract_name, None);
+        assert_eq!(arg_names(&fungible), ["src", "dst", "wad"]);
+
+        // An NFT transfer has a fourth topic and no data, which only the NFT declares.
+        let mut nft_topics = topics;
+        nft_topics.push(format!("0x{:064x}", 7));
+        let token = registry
+            .decode_log(EventEmitter::Address(OTHER), &nft_topics, "0x")
+            .expect("decode NFT log");
+        assert_eq!(token.contract_name.as_deref(), Some("Nft"));
+        assert_eq!(token.args[2].value, 7);
+        let borrowed = registry
+            .decode_log(EventEmitter::Address(DAI), &nft_topics, "0x")
+            .expect("decode NFT log elsewhere");
+        assert_eq!(borrowed.contract_name, None);
+        assert_eq!(arg_names(&borrowed), ["from", "to", "tokenId"]);
+    }
+
+    #[test]
+    fn two_contracts_at_one_address_leave_the_emitter_undecided() {
+        let (mut registry, topics, data) = two_tokens();
+        let event = parse_event_abis(&transfer_abi("a", "b", "c", false))
+            .expect("parse abi")
+            .remove(0);
+        registry
+            .insert_at(Some(DAI), Some("DaiV2".to_owned()), event)
+            .expect("insert event");
+
+        let by_address = registry
+            .decode_log(EventEmitter::Address(DAI), &topics, &data)
+            .expect("decode by address");
+        assert_eq!(by_address.contract_name, None);
+
+        let emitter = EventEmitter::Contract {
+            name: "DaiV2",
+            address: Some(DAI),
+        };
+        let by_name = registry
+            .decode_log(emitter, &topics, &data)
+            .expect("decode by name");
+        assert_eq!(by_name.contract_name.as_deref(), Some("DaiV2"));
+        assert_eq!(arg_names(&by_name), ["a", "b", "c"]);
     }
 }
