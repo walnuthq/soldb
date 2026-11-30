@@ -1271,12 +1271,12 @@ impl LoadedSource {
                 ))
             })?;
         let name = program.info.contract_name.clone();
-        let code_generator = program.code_generator();
+        let code_generator = program.code_generator;
         Ok(Self {
             root: root.to_path_buf(),
             source_files: program.source_files,
             contract: ContractDebugInfo::new(address, &name, program.info, program.source_contents)
-                .with_code_generator(Some(code_generator))
+                .with_code_generator(code_generator)
                 .with_storage_layout(program.storage_layout)
                 .with_transient_storage_layout(program.transient_storage_layout)
                 .with_errors(program.errors),

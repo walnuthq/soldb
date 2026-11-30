@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use soldb_core::{SoldbError, SoldbResult};
 
-use crate::artifacts::read_json_file;
+use crate::artifacts::{read_json_file, CodeGenerator};
 use crate::events::{abi_entries, parse_abi_json};
 use crate::opcodes;
 use crate::storage_layout::StorageLayout;
@@ -50,6 +50,9 @@ pub struct SourceMapProgram {
     pub storage_layout: Option<StorageLayout>,
     /// The contract's `transient-storage-layout` entry, when compiled with it.
     pub transient_storage_layout: Option<StorageLayout>,
+    /// Which of solc's pipelines produced the code, when the contract's `metadata` entry
+    /// says. Both emit a source map, so the map alone does not tell them apart.
+    pub code_generator: Option<CodeGenerator>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +336,8 @@ fn source_map_program_from_combined(
         contract_key,
     )?;
 
+    let code_generator = combined_code_generator(contract, artifact_path, contract_key)?;
+
     Ok(Some(SourceMapProgram {
         info,
         resources,
@@ -340,6 +345,45 @@ fn source_map_program_from_combined(
         source_files,
         storage_layout,
         transient_storage_layout,
+        code_generator,
+    }))
+}
+
+/// The pipeline a contract in a `combined.json` was compiled through, from the `metadata`
+/// solc writes for it: the compiler settings there carry `viaIR` when the via-IR pipeline
+/// ran and leave it out otherwise. `None` when the artifact was built without `metadata`,
+/// which leaves nothing to tell the two pipelines apart by.
+fn combined_code_generator(
+    contract: &Value,
+    artifact_path: &Path,
+    contract_key: &str,
+) -> SoldbResult<Option<CodeGenerator>> {
+    let parsed;
+    let metadata = match contract.get("metadata") {
+        // solc writes the metadata as a string of JSON, and an empty one for a contract
+        // that cannot be deployed.
+        Some(Value::String(text)) if text.trim().is_empty() => return Ok(None),
+        Some(Value::String(text)) => {
+            parsed = serde_json::from_str::<Value>(text).map_err(|error| {
+                SoldbError::Message(format!(
+                    "legacy artifact `{}` has invalid `metadata` for `{contract_key}`: {error}",
+                    artifact_path.display()
+                ))
+            })?;
+            &parsed
+        }
+        // A build tool that rewrites the file may have parsed it already.
+        Some(metadata @ Value::Object(_)) => metadata,
+        _ => return Ok(None),
+    };
+    let Some(settings) = metadata.get("settings").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let via_ir = settings.get("viaIR").and_then(Value::as_bool) == Some(true);
+    Ok(Some(if via_ir {
+        CodeGenerator::ViaIr
+    } else {
+        CodeGenerator::Legacy
     }))
 }
 
@@ -634,16 +678,16 @@ fn parse_inherited_string(field: Option<&str>, previous: &str) -> String {
 mod tests {
     use crate::metadata::FunctionExit;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use serde_json::json;
+    use serde_json::{json, Value};
 
-    use crate::Instruction;
+    use crate::{CodeGenerator, Instruction};
 
     use super::{
-        build_pc_to_instruction_map, is_legacy_compiler, load_source_map_program, parse_srcmap,
-        SourceMapEnvironment, SourceMapInfo,
+        build_pc_to_instruction_map, combined_code_generator, is_legacy_compiler,
+        load_source_map_program, parse_srcmap, SourceMapEnvironment, SourceMapInfo,
     };
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -716,6 +760,45 @@ mod tests {
     }
 
     #[test]
+    fn the_code_generator_is_what_the_metadata_records() {
+        let path = Path::new("combined.json");
+        let generator = |contract: Value| {
+            combined_code_generator(&contract, path, "C.sol:C").expect("readable metadata")
+        };
+        let metadata = |settings: Value| json!({ "settings": settings }).to_string();
+
+        // Both pipelines emit a source map, so without metadata neither is named.
+        assert_eq!(generator(json!({"srcmap-runtime": "0:1:0"})), None);
+        // solc records `viaIR` only when that pipeline ran.
+        assert_eq!(
+            generator(json!({"metadata": metadata(json!({"optimizer": {"enabled": true}}))})),
+            Some(CodeGenerator::Legacy)
+        );
+        assert_eq!(
+            generator(json!({"metadata": metadata(json!({"viaIR": true}))})),
+            Some(CodeGenerator::ViaIr)
+        );
+        assert_eq!(
+            generator(json!({"metadata": metadata(json!({"viaIR": false}))})),
+            Some(CodeGenerator::Legacy)
+        );
+        // Metadata a tool already parsed reads the same.
+        assert_eq!(
+            generator(json!({"metadata": {"settings": {"viaIR": true}}})),
+            Some(CodeGenerator::ViaIr)
+        );
+        // An empty entry, or one without settings, says nothing.
+        assert_eq!(generator(json!({"metadata": ""})), None);
+        assert_eq!(generator(json!({"metadata": "{}"})), None);
+        // A present entry that cannot be read is an error, not an unknown pipeline.
+        let error = combined_code_generator(&json!({"metadata": "{not json"}), path, "C.sol:C")
+            .expect_err("invalid metadata");
+        assert!(error
+            .to_string()
+            .contains("invalid `metadata` for `C.sol:C`"));
+    }
+
+    #[test]
     fn loads_runtime_combined_json_as_debug_info() {
         let dir = temp_dir("runtime");
         let source = "contract Counter { function add() external {} }";
@@ -729,6 +812,7 @@ mod tests {
                     "Counter.sol:Counter": {
                         "bin-runtime": "600100",
                         "srcmap-runtime": "0:8:0:-:0;9:3:0",
+                        "metadata": "{\"settings\":{\"viaIR\":true}}",
                         "storage-layout": {
                             "storage": [{
                                 "astId": 1,
@@ -790,6 +874,9 @@ mod tests {
             .expect("transient layout");
         assert!(transient.variable("locked").is_some());
         assert!(transient.variable("value").is_none());
+
+        // A source map does not mean the legacy pipeline: the metadata says via-IR here.
+        assert_eq!(program.code_generator, Some(CodeGenerator::ViaIr));
 
         assert_eq!(program.info.contract_name, "Counter");
         assert_eq!(program.info.environment, "call");

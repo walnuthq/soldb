@@ -1,0 +1,41 @@
+# A legacy source map does not say which of solc's pipelines produced the code: via-IR
+# emits one too. Only the legacy code generator keeps locals at fixed stack slots, so
+# they are inferred when the compiler's `metadata` says that pipeline ran and refused
+# otherwise, with the reason, rather than read from slots the optimizer never used.
+# REQUIRES: soldb
+# RUN: mkdir -p %t.via-ir %t.unknown %t.legacy
+# RUN: cp %S/compiler/Locals.sol %t.via-ir/ && cp %S/compiler/Locals.sol %t.unknown/ && cp %S/compiler/Locals.sol %t.legacy/
+# RUN: cd %S/compiler && %{solc_path} Locals.sol --via-ir --optimize --bin --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,metadata,storage-layout --overwrite -o %t.via-ir > %t.via-ir/compile.log 2>&1
+# RUN: cd %S/compiler && %{solc_path} Locals.sol --via-ir --optimize --bin --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,storage-layout --overwrite -o %t.unknown > %t.unknown/compile.log 2>&1
+# RUN: cd %S/compiler && %{solc_path} Locals.sol --optimize --bin --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,metadata,storage-layout --overwrite -o %t.legacy > %t.legacy/compile.log 2>&1
+
+# The metadata records `viaIR`, so the contract is known to have no layout to read.
+# RUN: %soldb run %t.via-ir/Locals.bin "accumulate(uint256,uint256)" 3 4 --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Locals:%t.via-ir -x 'break Locals.sol:10' -x continue -x vars -x 'print a' --batch 2>&1 | FileCheck %s --check-prefix=VIA-IR
+
+# VIA-IR: Breakpoint #1 hit at step {{[0-9]+}}, Locals.sol:10
+# VIA-IR-NOT: warning: local variables are inferred
+# VIA-IR-NOT: [stack+
+# VIA-IR: Variables: locals are unavailable here: this {{contract was compiled through|trace shows}} the via-IR
+# State variables do not depend on the pipeline.
+# VIA-IR: uint256 total = {{.*}} [slot 0x0]
+# VIA-IR: No such variable: `a` is not in scope
+# VIA-IR-NOT: [stack+
+
+# Without metadata nothing says which pipeline ran, and that is not taken to mean the
+# legacy one. The reason names what to compile with unless the trace itself showed the
+# via-IR calling convention.
+# RUN: %soldb run %t.unknown/Locals.bin "accumulate(uint256,uint256)" 3 4 --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Locals:%t.unknown -x 'break Locals.sol:10' -x continue -x vars -x 'print a' --batch 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+
+# UNKNOWN: Breakpoint #1 hit at step {{[0-9]+}}, Locals.sol:10
+# UNKNOWN-NOT: warning: local variables are inferred
+# UNKNOWN-NOT: [stack+
+# UNKNOWN: Variables: locals are unavailable here: {{the code generator of this contract is not known and only solc's legacy pipeline keeps variables at fixed stack slots \(add `metadata` to the `--combined-json` outputs|this trace shows the via-IR calling convention}}
+# UNKNOWN: No such variable: `a` is not in scope
+# UNKNOWN-NOT: [stack+
+
+# The same source through the legacy pipeline, which the metadata also records.
+# RUN: %soldb run %t.legacy/Locals.bin "accumulate(uint256,uint256)" 3 4 --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Locals:%t.legacy -x 'break Locals.sol:10' -x continue -x 'print a' -x 'print b' --batch 2>&1 | FileCheck %s --check-prefix=LEGACY
+
+# LEGACY: warning: local variables are inferred from the legacy source map
+# LEGACY: uint256 a = 3 [stack+{{[0-9]+}}]
+# LEGACY: uint256 b = 4 [stack+{{[0-9]+}}]

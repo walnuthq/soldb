@@ -2482,14 +2482,14 @@ impl TraceSourceIndex {
                 None,
             );
         }
-        let code_generator = program.code_generator();
+        let code_generator = program.code_generator;
         let debug = ContractDebugInfo::new(
             spec.address.as_deref(),
             &spec.name,
             program.info,
             program.source_contents,
         )
-        .with_code_generator(Some(code_generator))
+        .with_code_generator(code_generator)
         .with_code_hash(spec.code_hash.as_deref())
         .with_storage_layout(program.storage_layout)
         .with_transient_storage_layout(program.transient_storage_layout)

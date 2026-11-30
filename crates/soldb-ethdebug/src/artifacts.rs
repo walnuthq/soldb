@@ -53,6 +53,11 @@ pub struct DebugProgram {
     pub source_files: BTreeMap<u64, PathBuf>,
     /// True when the program came from a legacy `srcmap` rather than ETHDebug.
     pub legacy: bool,
+    /// The code generator the program came from, when something says which. ETHDebug
+    /// comes from solc's via-IR pipeline or from a compiler built on IR. A legacy `srcmap`
+    /// says nothing either way, since both of solc's pipelines emit one, so for it this is
+    /// what the compiler's `metadata` records and `None` without that.
+    pub code_generator: Option<CodeGenerator>,
     /// The contract's storage layout, when it was compiled with `--storage-layout`.
     pub storage_layout: Option<StorageLayout>,
     /// Where its `transient` state variables live, from `--transient-storage-layout`.
@@ -65,18 +70,6 @@ pub struct DebugProgram {
 }
 
 impl DebugProgram {
-    /// The code generator the program came from. A legacy `srcmap` is taken to come from
-    /// the legacy pipeline, which is the only one that emits nothing else; ETHDebug comes
-    /// from solc's via-IR pipeline or from a compiler built on IR.
-    #[must_use]
-    pub const fn code_generator(&self) -> CodeGenerator {
-        if self.legacy {
-            CodeGenerator::Legacy
-        } else {
-            CodeGenerator::ViaIr
-        }
-    }
-
     /// Fills in the source text for every source the program names, from the compilation
     /// record first and from disk next to the artifacts otherwise.
     fn read_sources(&mut self, root: &Path, source_roots: &[PathBuf]) {
@@ -373,6 +366,7 @@ pub fn load_debug_program_with_sources(
             source_contents: BTreeMap::new(),
             source_files: BTreeMap::new(),
             legacy: false,
+            code_generator: Some(CodeGenerator::ViaIr),
             storage_layout,
             transient_storage_layout,
             errors,
@@ -402,6 +396,7 @@ pub fn load_debug_program_with_sources(
         source_contents: program.source_contents,
         source_files: program.source_files,
         legacy: true,
+        code_generator: program.code_generator,
         storage_layout,
         transient_storage_layout,
         errors,
@@ -537,6 +532,7 @@ mod tests {
         contract_name_from_program_path, ethdebug_resources_from_metadata, find_ethdebug_metadata,
         find_program_ethdebug, load_abi, load_debug_program, load_ethdebug_metadata,
         load_storage_layout, load_transient_storage_layout, read_debug_source, read_json_file,
+        CodeGenerator,
     };
     use crate::errors::load_error_abis;
     use crate::events::event_abis;
@@ -578,6 +574,7 @@ mod tests {
             .expect("load")
             .expect("present");
         assert!(!program.legacy);
+        assert_eq!(program.code_generator, Some(CodeGenerator::ViaIr));
         assert_eq!(program.info.contract_name, "Counter");
         assert_eq!(program.info.environment, "call");
         assert!(program.info.instruction_at_pc(7).is_some());
@@ -742,6 +739,8 @@ mod tests {
             .expect("load")
             .expect("present");
         assert!(program.legacy);
+        // Both of solc's pipelines emit a source map, so the map names neither.
+        assert_eq!(program.code_generator, None);
         assert_eq!(
             program.source_contents.get(&0).map(String::as_str),
             Some(source)

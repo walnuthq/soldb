@@ -10,7 +10,7 @@
 # RUN: rm -rf %t
 # RUN: mkdir -p %t/solar %t/solc
 # RUN: %if compiler-solar %{ cd %S/.. && %solar Inline.sol --emit=abi,bin,bin-runtime,srcmap,srcmap-runtime --out-dir %t/solar > %t/solar/compile.stdout 2> %t/solar/compile.stderr %}
-# RUN: %if compiler-solc %{ cd %S/.. && %solc Inline.sol --bin --abi --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,storage-layout -o %t/solc > %t/solc/compile.stdout 2> %t/solc/compile.stderr %}
+# RUN: %if compiler-solc %{ cd %S/.. && %solc Inline.sol --bin --abi --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,metadata,storage-layout -o %t/solc > %t/solc/compile.stdout 2> %t/solc/compile.stderr %}
 # RUN: %if compiler-solar %{ cp %S/../Inline.sol %t/solar/Inline.sol %}
 # RUN: %if compiler-solc %{ cp %S/../Inline.sol %t/solc/Inline.sol %}
 # RUN: %if compiler-solar %{ jq -er '.contracts["Inline.sol:Inline"].bin | strings | select(length > 0)' %t/solar/combined.json > %t/solar/Inline.bin %}

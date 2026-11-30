@@ -14,7 +14,7 @@
 # RUN: rm -rf %t
 # RUN: mkdir -p %t/solar %t/solc
 # RUN: %if compiler-solar %{ cd %S/.. && %solar Clauses.sol --emit=abi,bin,bin-runtime,srcmap,srcmap-runtime --out-dir %t/solar > %t/solar/compile.stdout 2> %t/solar/compile.stderr %}
-# RUN: %if compiler-solc %{ cd %S/.. && %solc Clauses.sol --bin --abi --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,storage-layout -o %t/solc > %t/solc/compile.stdout 2> %t/solc/compile.stderr %}
+# RUN: %if compiler-solc %{ cd %S/.. && %solc Clauses.sol --bin --abi --combined-json abi,bin,bin-runtime,srcmap,srcmap-runtime,metadata,storage-layout -o %t/solc > %t/solc/compile.stdout 2> %t/solc/compile.stderr %}
 # RUN: %if compiler-solar %{ cp %S/../Clauses.sol %t/solar/Clauses.sol %}
 # RUN: %if compiler-solc %{ cp %S/../Clauses.sol %t/solc/Clauses.sol %}
 # RUN: %if compiler-solar %{ jq -er '.contracts["Clauses.sol:Clauses"].bin | strings | select(length > 0)' %t/solar/combined.json > %t/solar/Clauses.bin %}

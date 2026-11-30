@@ -1472,8 +1472,9 @@ fn locals_support(contract: &ContractDebugInfo, evidence: Evidence) -> Result<()
         ),
         (Some(CodeGenerator::Legacy), _) | (None, Some(ArgumentLayout::Ordered(_))) => Ok(()),
         (None, _) => Err(
-            "the code generator is not known; only solc's legacy pipeline keeps variables at \
-             fixed stack slots",
+            "the code generator of this contract is not known and only solc's legacy pipeline \
+             keeps variables at fixed stack slots (add `metadata` to the `--combined-json` \
+             outputs to record which one ran)",
         ),
     }
 }
