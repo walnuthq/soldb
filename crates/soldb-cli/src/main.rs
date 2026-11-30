@@ -2521,7 +2521,7 @@ fn format_trace_event(
     emitter: EventEmitter<'_>,
     events: &EventRegistry,
 ) -> String {
-    if let Some(decoded) = events.decode_log(emitter, &log.topics, &log.data) {
+    if let Some(decoded) = events.decode_log_from(emitter, &log.topics, &log.data) {
         return format_decoded_event_inline(&decoded);
     }
     let topic = log.topics.first().map_or("<anonymous>", String::as_str);
@@ -2901,7 +2901,8 @@ fn print_events(logs: &[RpcLog], events: &EventRegistry) {
     }
 
     for (index, log) in logs.iter().enumerate() {
-        if let Some(decoded) = events.decode_log(receipt_emitter(log), &log.topics, &log.data) {
+        if let Some(decoded) = events.decode_log_from(receipt_emitter(log), &log.topics, &log.data)
+        {
             print_decoded_event(index, &decoded);
             continue;
         }
@@ -2958,7 +2959,9 @@ fn events_to_json(tx_hash: &str, logs: &[RpcLog], events: &EventRegistry) -> Sol
         .iter()
         .enumerate()
         .map(|(index, log)| {
-            if let Some(decoded) = events.decode_log(receipt_emitter(log), &log.topics, &log.data) {
+            if let Some(decoded) =
+                events.decode_log_from(receipt_emitter(log), &log.topics, &log.data)
+            {
                 return decoded_event_to_json(index, log, &decoded);
             }
 
@@ -4441,7 +4444,7 @@ contract Counter {
                 .expect("events")
                 .remove(0);
             let decoded = registry
-                .decode_log(
+                .decode_log_from(
                     EventEmitter::Address("0xABC"),
                     &[soldb_ethdebug::event_topic(&event)],
                     &format!("0x{:064x}", 7),
