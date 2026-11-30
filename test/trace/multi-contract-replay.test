@@ -57,3 +57,23 @@
 # PLAIN-NEXT:   #2 0x6a85ebf0eba5307943bdf27d02d198bc64e9ffed::0x55ec8a03
 # PLAIN-NEXT:     0x02d5554e2af60251{{.*}} [event]
 # PLAIN-NEXT:     ← return 0x{{0+}}50
+
+# Debug info for one contract, given with its address, describes that address only. The
+# orchestrator the transaction entered stays an address, and is not read through the
+# source map of the one contract loaded.
+# RUN: %soldb replay %{project_root}/test/fixtures/replay/process-order-sepolia.json --ethdebug-dir 0x6a85ebf0Eba5307943bDF27D02d198Bc64e9ffEd:TaxCalculator:%{project_root}/test/walnut_0x75964ba0087ff8ae69bd7c17c8c4db66bc0c8e75603f79de1265c61ddfd98f2e_1756985337815_2zvewt/0x6a85ebf0Eba5307943bDF27D02d198Bc64e9ffEd/debug 2>&1 | FileCheck --check-prefix=ONE %s
+
+# ONE-NOT: Compiler:
+# ONE: Contract: 0x59a714559b46c823d87986b5c5b7c630e2f5668d
+# ONE-NOT: Compiler:
+# ONE: Call Stack:
+# ONE-NEXT: ---
+# ONE-NEXT: #0 0x59a714559b46c823d87986b5c5b7c630e2f5668d::runtime_dispatcher
+# ONE-NEXT:   #1 0xdcdd1dd0ff17043f8bcd1ac9e5be20bbed4fac0a::0x41304fac
+# ONE-NEXT:     0xdf2f43000ad262ff{{.*}} [event]
+# ONE-NEXT:   #2 TaxCalculator::calculateTax(uint256 value = 1000, string orderType = physical) at {{.*}}TaxCalculator.sol:7
+# ONE-NEXT:     #3 getBaseRate(string orderType) [internal] at {{.*}}TaxCalculator.sol:18
+# ONE: ← return (uint256 = 80)
+# ONE-NEXT:   #4 0xdcdd1dd0ff17043f8bcd1ac9e5be20bbed4fac0a::0xfc8a475f
+# ONE-NOT: [inlined]
+# ONE:   ← return 0x{{0+}}438
