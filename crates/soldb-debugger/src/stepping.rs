@@ -1658,10 +1658,11 @@ impl StepMap {
     ///
     /// The root frame executes the transaction's target, or the created contract for a
     /// deployment; a trace with several top-level calls has a root frame for each. A
-    /// contract given with an address describes any frame that executes it; when only one
-    /// contract is given and the trace has one root, it also describes the root whatever
-    /// address it names, so a single `--ethdebug-dir` applies to the transaction it was
-    /// passed for.
+    /// contract given with an address describes the frames that execute that address and
+    /// no others. When only one contract is given and the trace has one root, a contract
+    /// that names no address describes the root, so a single `--ethdebug-dir <dir>`
+    /// applies to the transaction it was passed for; so does one given with an address
+    /// when the root's own is unknown, as a creation's can be.
     #[must_use]
     pub fn new(trace: &TransactionTrace, contracts: Vec<ContractDebugInfo>) -> Self {
         Self::build(trace, contracts, true)
@@ -1717,7 +1718,13 @@ impl StepMap {
                     return Some(index);
                 }
             }
-            (root && single_root && contracts.len() == 1).then_some(0)
+            // A lone contract stands for the lone root only where nothing says otherwise:
+            // it names no address, or the root's is unknown. One loaded for an address the
+            // root does not run describes other code, and the root has no debug info.
+            let [only] = contracts.as_slice() else {
+                return None;
+            };
+            (root && single_root && (only.address.is_none() || address.is_none())).then_some(0)
         };
 
         // Pass 1: EVM frames, executing addresses, and each step's own span.
@@ -5619,6 +5626,49 @@ contract D {
         assert!(map.contract_at_step(3).is_none());
         assert!(map.contract_at_step(14).is_none());
         let map = StepMap::new(&outer_calls_inner(), vec![contract(None)]);
+        assert!(map.contract_at_step(3).is_some());
+    }
+
+    #[test]
+    fn a_single_contract_with_an_address_describes_only_that_address() {
+        // The root at `ROOT` has no debug info and calls the one loaded contract.
+        let word = format!("0x{:0>64}", CREATED.trim_start_matches("0x"));
+        let call_created = ["0x0", "0x0", "0x0", "0x0", "0x0", word.as_str(), "0x0"];
+        let mut trace = trace(vec![
+            step(10, 1, "JUMPDEST", &[]),
+            step(12, 1, "CALL", &call_created),
+            step(20, 2, "JUMPDEST", &[]),
+            step(21, 2, "ADD", &[]),
+            step(14, 1, "POP", &[]),
+            step(30, 1, "STOP", &[]),
+        ]);
+        trace.artifacts.calls = vec![call(0, 2, 4, "CALL", CREATED)];
+        let map = StepMap::new(&trace, vec![contract(Some(CREATED))]);
+        // The root's steps are not read through the callee's source map.
+        for index in [0, 1, 4, 5] {
+            assert!(map.contract_at_step(index).is_none(), "step {index}");
+            assert!(map.line_key(index).is_none(), "step {index}");
+        }
+        let callee = map.contract_at_step(3).expect("the loaded contract");
+        assert_eq!(callee.address.as_deref(), Some(CREATED));
+        let frames = map.frames(5);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].function_name, None);
+        assert_eq!(frames[0].address.as_deref(), Some(ROOT));
+
+        // Loaded for the root's own address, or for none, it describes the root.
+        for address in [Some(ROOT), None] {
+            let map = StepMap::new(&trace, vec![contract(address)]);
+            assert!(map.contract_at_step(0).is_some(), "{address:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_contract_describes_a_root_whose_address_is_unknown() {
+        // A creation that failed has no address to compare the contract's with.
+        let mut trace = outer_calls_inner();
+        trace.to_addr = None;
+        let map = StepMap::new(&trace, vec![contract(Some(CREATED))]);
         assert!(map.contract_at_step(3).is_some());
     }
 

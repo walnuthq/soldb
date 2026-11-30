@@ -2206,7 +2206,9 @@ fn summary_step_map(
 }
 
 /// The spec describing the code at `address`: the one given for that address, or the
-/// only one given, which applies to whatever the transaction called.
+/// only one given when nothing says it describes other code, because it names no address
+/// or `address` is unknown. A lone spec given for another address leaves the code at
+/// `address` without debug info, which is how `StepMap` reads the trace too.
 fn spec_for_address<'a>(
     specs: &'a [ResolvedContractSpec],
     address: Option<&str>,
@@ -2220,7 +2222,7 @@ fn spec_for_address<'a>(
     });
     match (at_address, specs) {
         (Some(spec), _) => Some(spec),
-        (None, [only]) => Some(only),
+        (None, [only]) if only.address.is_none() || address.is_none() => Some(only),
         (None, _) => None,
     }
 }
@@ -4355,6 +4357,27 @@ contract Counter {
             find_abi_file(&debug_dir, "Token").expect("abi path"),
             debug_dir.join("Token.abi")
         );
+    }
+
+    #[test]
+    fn a_lone_spec_given_for_another_address_does_not_describe_the_root() {
+        let spec = |address: Option<&str>| ResolvedContractSpec {
+            address: address.map(str::to_owned),
+            name: "Callee".to_owned(),
+            debug_dir: PathBuf::from("out"),
+            source_paths: Vec::new(),
+            code_hash: None,
+        };
+        let callee = "0xD2869042E12a3506100af1D192b5b04D65137941";
+        let root = "0x2df9c154fe24d081cfe568645fb4075d725431e0";
+        let with_address = [spec(Some(callee))];
+        assert!(spec_for_address(&with_address, Some(root)).is_none());
+        // Its own address matches whatever the case, and an unknown one contradicts nothing.
+        assert!(spec_for_address(&with_address, Some(&callee.to_ascii_lowercase())).is_some());
+        assert!(spec_for_address(&with_address, None).is_some());
+        // A spec that names no address is for the transaction it was passed with.
+        assert!(spec_for_address(&[spec(None)], Some(root)).is_some());
+        assert!(spec_for_address(&[spec(None), spec(None)], Some(root)).is_none());
     }
 
     #[test]
