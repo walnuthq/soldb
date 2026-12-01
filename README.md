@@ -159,7 +159,13 @@ Every call is nested under its caller, with the arguments it was called with, th
 it emitted, and what it returned. A call into another contract is named from that
 contract's debug info, and one without debug info shows its address and selector. An
 event is marked `[event]`, and one a revert undid is still shown where it was emitted,
-marked `(reverted)`. A modifier
+marked `(reverted)`. It is named for the contract whose code emitted it, which under a
+`DELEGATECALL` is the code that ran and not the account the log belongs to, and decoded
+with that contract's own declaration. When the emitting code has no debug info, or its
+ABI does not declare the event, the log is decoded with the declaration of another
+loaded contract that shares the topic and shown without a contract name; the parameter
+names are then that other declaration's. `list-events` reads a receipt, which has no
+code, and names an event for the contract loaded at the log's address. A modifier
 is shown as a frame of its own around the function, marked `[modifier]`, and a function
 the optimizer put in line is listed in the frame it ran in, marked `[inlined]`: it was
 not called, so it has no arguments and no return value.

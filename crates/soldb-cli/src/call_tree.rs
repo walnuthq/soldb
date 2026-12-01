@@ -9,7 +9,7 @@ use soldb_core::TransactionTrace;
 use soldb_debugger::{
     CallExit, CallNode, ContractDebugInfo, FrameArgument, PlacedLog, SourceFunction, StepMap,
 };
-use soldb_ethdebug::{ErrorRegistry, EventRegistry};
+use soldb_ethdebug::{ErrorRegistry, EventEmitter, EventRegistry};
 
 use crate::{
     decode_calldata_word, descriptor_from_source_function, dim, error_color, event_color,
@@ -229,13 +229,37 @@ impl Tree<'_> {
     /// One event, decoded when an ABI declares it, tagged `[event]` as a call is
     /// `[internal]`, and marked when a revert undid it.
     fn emit_line(&self, log: &PlacedLog, level: usize) -> Line {
-        let event = event_color(format_trace_event(&log.log, self.context.events));
+        let event = event_color(format_trace_event(
+            &log.log,
+            self.emitter(log),
+            self.context.events,
+        ));
         let undone = if log.reverted {
             format!(" {}", dim("(reverted)"))
         } else {
             String::new()
         };
         plain(level, format!("{event} {}{undone}", dim("[event]")))
+    }
+
+    /// Whose code emitted `log`: the contract the `LOG` step runs, which under a
+    /// `DELEGATECALL` is not the account the log is emitted for, or the address of code
+    /// without debug info. A log the recording does not place has only its account.
+    fn emitter<'a>(&'a self, log: &'a PlacedLog) -> EventEmitter<'a> {
+        let Some(step) = log.step else {
+            return EventEmitter::Address(&log.log.address);
+        };
+        match (
+            self.map.contract_at_step(step),
+            self.map.executing_address(step),
+        ) {
+            (Some(contract), _) => EventEmitter::Contract {
+                name: &contract.name,
+                address: contract.address.as_deref(),
+            },
+            (None, Some(address)) => EventEmitter::Address(address),
+            (None, None) => EventEmitter::Unknown,
+        }
     }
 
     fn callee(&self, index: usize, level: usize) -> Vec<Line> {
@@ -553,8 +577,8 @@ mod tests {
     use soldb_core::{Bytes, ExecutionLog, StepSnapshot, TraceStep, TransactionTrace};
     use soldb_debugger::{ContractDebugInfo, StepMap};
     use soldb_ethdebug::{
-        encode_function_call, function_selector, source_range, ErrorRegistry, EthdebugInfo,
-        EventRegistry, Instruction,
+        encode_function_call, event_topic, function_selector, parse_event_abis, source_range,
+        ErrorRegistry, EthdebugInfo, EventRegistry, Instruction,
     };
 
     use super::{call_tree_lines, CallTreeContext};
@@ -660,18 +684,28 @@ contract C {
         calls: usize,
         root_halt: (&str, &[u8]),
     ) -> TransactionTrace {
+        trace_calling("CALL", callee, halt, calls, root_halt)
+    }
+
+    /// [`trace`], with the external calls made by `call`: `CALL` or `DELEGATECALL`.
+    fn trace_calling(
+        call: &str,
+        callee: &[(u64, &str, &[&str])],
+        halt: (&str, &[u8]),
+        calls: usize,
+        root_halt: (&str, &[u8]),
+    ) -> TransactionTrace {
         let input =
             hex_bytes(&encode_function_call("run(uint256)", &["7".to_owned()]).expect("calldata"));
         let address = format!("0x{}", CALLEE.trim_start_matches("0x"));
+        // A `DELEGATECALL` takes no value.
+        let value: &[&str] = if call == "CALL" { &["0x0"] } else { &[] };
         let call_stack = [
-            "0x0",
-            "0x0",
-            "0x24",
-            "0x0",
-            "0x0",
-            address.as_str(),
-            "0xffff",
-        ];
+            &["0x0", "0x0", "0x24", "0x0"],
+            value,
+            &[address.as_str(), "0xffff"],
+        ]
+        .concat();
         let mut steps = vec![
             step(0, 1, "PUSH1", &[], &[]),
             step(1, 1, "JUMP", &["0xa"], &[]),
@@ -683,7 +717,7 @@ contract C {
             step(13, 1, "JUMPDEST", &["0x64", "0x1"], &[]),
         ];
         for _ in 0..calls {
-            steps.push(step(14, 1, "CALL", &call_stack, &input));
+            steps.push(step(14, 1, call, &call_stack, &input));
             for (pc, op, stack) in callee {
                 steps.push(step(*pc, 2, op, stack, &[]));
             }
@@ -716,6 +750,14 @@ contract C {
     }
 
     fn lines(trace: &TransactionTrace, contracts: Vec<ContractDebugInfo>) -> Vec<String> {
+        lines_with_events(trace, contracts, &EventRegistry::default())
+    }
+
+    fn lines_with_events(
+        trace: &TransactionTrace,
+        contracts: Vec<ContractDebugInfo>,
+        events: &EventRegistry,
+    ) -> Vec<String> {
         let map = StepMap::new(trace, contracts);
         let errors = ErrorRegistry::default();
         call_tree_lines(
@@ -723,7 +765,7 @@ contract C {
             &map,
             &CallTreeContext {
                 errors: &errors,
-                events: &EventRegistry::default(),
+                events,
                 root_call: None,
                 root_name: "Root",
             },
@@ -780,6 +822,81 @@ contract C {
         let lines = lines(&unplaced, contracts());
         assert_eq!(lines[5], "    ← return (uint256 = 1)");
         assert_eq!(lines[7..], [format!("  {emit}"), format!("  {emit}")]);
+    }
+
+    #[test]
+    fn an_event_is_named_for_the_contract_whose_code_emitted_it() {
+        // `Vault` at the root and `Token` at the callee declare one topic under different
+        // parameter names, and `Vault`'s declaration is loaded last.
+        let moved = |parameter: &str| {
+            parse_event_abis(&format!(
+                r#"[{{"type":"event","name":"Moved","inputs":[{{"name":"{parameter}","type":"uint256","indexed":true}}]}}]"#
+            ))
+            .expect("event abi")
+            .remove(0)
+        };
+        let topic = event_topic(&moved("amount"));
+        let mut events = EventRegistry::default();
+        for (address, name, parameter) in [(CALLEE, "Token", "amount"), (ROOT, "Vault", "wad")] {
+            events
+                .insert_at(Some(address), Some(name.to_owned()), moved(parameter))
+                .expect("insert event");
+        }
+        let named = |address: &str, name: &str| {
+            let mut contract = contract(address);
+            name.clone_into(&mut contract.name);
+            contract
+        };
+        let loaded = || vec![named(ROOT, "Vault"), named(CALLEE, "Token")];
+        // The callee emits `Moved(5)`: offset, size, and two topics from the top.
+        let emits: &[(u64, &str, &[&str])] = &[
+            (0, "PUSH1", &[]),
+            (1, "JUMP", &["0xa"]),
+            (10, "JUMPDEST", &["0x7"]),
+            (11, "LOG2", &["0x5", &topic, "0x0", "0x0"]),
+        ];
+        let event_line = |trace: &TransactionTrace, contracts, events: &EventRegistry| {
+            lines_with_events(trace, contracts, events)
+                .into_iter()
+                .find(|line| line.ends_with("[event]"))
+                .expect("event line")
+        };
+
+        let called = trace(emits, ("RETURN", &word(1)), 1, ("STOP", &[]));
+        assert_eq!(
+            event_line(&called, loaded(), &events),
+            "    Token::Moved(amount = 5) [event]"
+        );
+
+        // Through a `DELEGATECALL` the log is the root's, where `Vault` declares the
+        // event too, and the code that emitted it is still `Token`'s.
+        let delegated = trace_calling(
+            "DELEGATECALL",
+            emits,
+            ("RETURN", &word(1)),
+            1,
+            ("STOP", &[]),
+        );
+        assert_eq!(
+            event_line(&delegated, loaded(), &events),
+            "    Token::Moved(amount = 5) [event]"
+        );
+
+        // Code without debug info borrows a declaration and not the name that came with it.
+        let mut vault_only = EventRegistry::default();
+        vault_only
+            .insert_at(Some(ROOT), Some("Vault".to_owned()), moved("wad"))
+            .expect("insert event");
+        assert_eq!(
+            event_line(&called, vec![named(ROOT, "Vault")], &vault_only),
+            "    Moved(wad = 5) [event]"
+        );
+
+        // An ABI loaded for the emitting address names it without a debug program.
+        assert_eq!(
+            event_line(&called, vec![named(ROOT, "Vault")], &events),
+            "    Token::Moved(amount = 5) [event]"
+        );
     }
 
     #[test]

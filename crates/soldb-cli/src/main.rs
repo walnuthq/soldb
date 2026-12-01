@@ -35,7 +35,7 @@ use soldb_ethdebug::{
     encode_function_call, event_abis, find_ethdebug_metadata, function_selector, load_abi,
     load_debug_program_with_sources, load_error_abis, load_ethdebug_metadata,
     parse_contract_mapping, parse_ethdebug_spec, parse_signature, DecodedEvent, ErrorRegistry,
-    EthdebugMetadata, EventRegistry, SourceMapEnvironment,
+    EthdebugMetadata, EventEmitter, EventRegistry, SourceMapEnvironment,
 };
 use soldb_repl::{
     DebuggerCommand, DebuggerInfoCommand, DebuggerState, Level, Output, Renderer, Session,
@@ -2514,8 +2514,14 @@ impl TraceSourceIndex {
     }
 }
 
-fn format_trace_event(log: &ExecutionLog, events: &EventRegistry) -> String {
-    if let Some(decoded) = events.decode_log(&log.topics, &log.data) {
+/// One log as the call tree shows it, decoded with `emitter`'s declaration of the event
+/// and under its name when it has one.
+fn format_trace_event(
+    log: &ExecutionLog,
+    emitter: EventEmitter<'_>,
+    events: &EventRegistry,
+) -> String {
+    if let Some(decoded) = events.decode_log_from(emitter, &log.topics, &log.data) {
         return format_decoded_event_inline(&decoded);
     }
     let topic = log.topics.first().map_or("<anonymous>", String::as_str);
@@ -2895,7 +2901,8 @@ fn print_events(logs: &[RpcLog], events: &EventRegistry) {
     }
 
     for (index, log) in logs.iter().enumerate() {
-        if let Some(decoded) = events.decode_log(&log.topics, &log.data) {
+        if let Some(decoded) = events.decode_log_from(receipt_emitter(log), &log.topics, &log.data)
+        {
             print_decoded_event(index, &decoded);
             continue;
         }
@@ -2917,6 +2924,13 @@ fn print_events(logs: &[RpcLog], events: &EventRegistry) {
             number_color(normalize_hex(&log.data))
         );
     }
+}
+
+/// Who emitted a log of a receipt. A receipt has the account a log was emitted for and
+/// nothing about the code that ran, so the emitter is the contract loaded for that
+/// account: for a proxy, whatever the user said is there.
+fn receipt_emitter(log: &RpcLog) -> EventEmitter<'_> {
+    EventEmitter::Address(&log.address)
 }
 
 fn print_decoded_event(index: usize, decoded: &DecodedEvent) {
@@ -2945,7 +2959,9 @@ fn events_to_json(tx_hash: &str, logs: &[RpcLog], events: &EventRegistry) -> Sol
         .iter()
         .enumerate()
         .map(|(index, log)| {
-            if let Some(decoded) = events.decode_log(&log.topics, &log.data) {
+            if let Some(decoded) =
+                events.decode_log_from(receipt_emitter(log), &log.topics, &log.data)
+            {
                 return decoded_event_to_json(index, log, &decoded);
             }
 
@@ -3091,7 +3107,7 @@ fn event_registry_for_specs(specs: Vec<ResolvedContractSpec>) -> SoldbResult<Eve
             continue;
         };
         for event in event_abis(&abi)? {
-            registry.insert(Some(spec.name.clone()), event)?;
+            registry.insert_at(spec.address.as_deref(), Some(spec.name.clone()), event)?;
         }
     }
     Ok(registry)
@@ -4428,7 +4444,8 @@ contract Counter {
                 .expect("events")
                 .remove(0);
             let decoded = registry
-                .decode_log(
+                .decode_log_from(
+                    EventEmitter::Address("0xABC"),
                     &[soldb_ethdebug::event_topic(&event)],
                     &format!("0x{:064x}", 7),
                 )
@@ -4436,6 +4453,45 @@ contract Counter {
             assert_eq!(decoded.event, "Updated", "{label}");
             assert_eq!(decoded.contract_name.as_deref(), Some("Token"), "{label}");
         }
+    }
+
+    #[test]
+    fn listed_events_are_named_for_the_contract_at_their_address() {
+        const DAI: &str = "0x6b175474e89094c44da98b954eedeac495271d0f";
+        const DEBT: &str = "0x00000000000000000000000000000000000000d1";
+        let transfer = |value: &str| {
+            parse_event_abis(&format!(
+                r#"[{{"type":"event","name":"Transfer","inputs":[{{"name":"{value}","type":"uint256","indexed":false}}]}}]"#
+            ))
+            .expect("event abi")
+            .remove(0)
+        };
+        let topic = soldb_ethdebug::event_topic(&transfer("wad"));
+        let mut registry = EventRegistry::default();
+        for (address, name, value) in [(DAI, "Dai", "wad"), (DEBT, "DebtToken", "value")] {
+            registry
+                .insert_at(Some(address), Some(name.to_owned()), transfer(value))
+                .expect("insert event");
+        }
+        // One log from each loaded contract, and one from a contract that is not loaded.
+        let logs =
+            [DAI, DEBT, "0x00000000000000000000000000000000000000ee"].map(|address| RpcLog {
+                address: address.to_owned(),
+                topics: vec![topic.clone()],
+                data: format!("0x{:064x}", 30),
+            });
+
+        let output = events_to_json("0xabc", &logs, &registry).expect("events json");
+        let document = serde_json::from_str::<serde_json::Value>(&output).expect("json");
+        let events = document["events"].as_array().expect("events");
+        assert_eq!(events[0]["contract_name"], "Dai");
+        assert_eq!(events[0]["datas"][0]["name"], "wad");
+        assert_eq!(events[1]["contract_name"], "DebtToken");
+        assert_eq!(events[1]["datas"][0]["name"], "value");
+        // A borrowed declaration decodes the log and names no contract.
+        assert_eq!(events[2]["event"], "Transfer");
+        assert_eq!(events[2]["datas"][0]["value"], 30);
+        assert!(events[2].get("contract_name").is_none());
     }
 
     #[test]

@@ -1,0 +1,30 @@
+# An event is printed under the contract whose code emitted it, with that contract's own
+# parameter names, when several loaded contracts declare the same topic. Code without
+# debug info borrows a declaration to decode with, and not the name that came with it.
+# No node: Desk's constructor creates the Coin and the Note.
+# REQUIRES: soldb
+# RUN: %soldb compile %S/../examples/SharedEvents.sol -o %t.out --solc %{solc_path} > /dev/null 2>&1
+# RUN: %soldb run %t.out/Desk.bin "settle(address,uint256)" 0x00000000000000000000000000000000000000b0 25 --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Coin:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Note:%t.out --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Desk:%t.out 2>&1 | FileCheck --check-prefix=ALL %s
+# The order the contracts are named in changes nothing.
+# RUN: %soldb run %t.out/Desk.bin "settle(address,uint256)" 0x00000000000000000000000000000000000000b0 25 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Desk:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Note:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Coin:%t.out 2>&1 | FileCheck --check-prefix=ALL %s
+
+# ALL: Coin::move(
+# ALL-NEXT: Coin::Transfer(src = 0x5fbdb2315678afecb367f032d93f642f64180aa3, dst = 0x{{0+}}b0, wad = 25) [event]
+# ALL-NEXT: Note::move(
+# ALL-NEXT: Note::Transfer(from = 0x5fbdb2315678afecb367f032d93f642f64180aa3, to = 0x{{0+}}b0, value = 25) [event]
+# The third call is a `DELEGATECALL`: the log is Desk's, and the code that emitted it Note's.
+# ALL-NEXT: Note::move(
+# ALL-NEXT: Note::Transfer(from = 0x{{[0-9a-f]+}}, to = 0x{{0+}}b0, value = 25) [event]
+# ALL-NEXT: Desk::Transfer(sender = 0x{{[0-9a-f]+}}, receiver = 0x{{0+}}b0, amount = 25) [event]
+# ALL-NOT: [event]
+
+# With Desk alone, the tokens' logs are decoded with its declaration and carry no name.
+# RUN: %soldb run %t.out/Desk.bin "settle(address,uint256)" 0x00000000000000000000000000000000000000b0 25 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Desk:%t.out 2>&1 | FileCheck --check-prefix=ONE %s
+
+# ONE: 0xa16e02e87b7454126e5e10d957a927a7f5b5d2be::0x
+# ONE-NEXT: {{^ +}}Transfer(sender = 0x5fbdb2315678afecb367f032d93f642f64180aa3, receiver = 0x{{0+}}b0, amount = 25) [event]
+# ONE-NEXT: 0xb7a5bd0345ef1cc5e66bf61bdec17d2461fbd968::0x
+# ONE-NEXT: {{^ +}}Transfer(sender =
+# ONE-NEXT: 0xb7a5bd0345ef1cc5e66bf61bdec17d2461fbd968::0x
+# ONE-NEXT: {{^ +}}Transfer(sender =
+# ONE-NEXT: {{^ +}}Desk::Transfer(sender =
