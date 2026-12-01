@@ -9,6 +9,12 @@
 # RUN: %soldb list-events --help 2>&1 | FileCheck %s --check-prefix=EVENTS
 # RUN: %soldb list-contracts --help 2>&1 | FileCheck %s --check-prefix=CONTRACTS
 # RUN: %soldb bridge --help 2>&1 | FileCheck %s --check-prefix=BRIDGE
+# RUN: %soldb replay --help 2>&1 | FileCheck %s --check-prefix=DEBUGGER
+# RUN: %soldb run --help 2>&1 | FileCheck %s --check-prefix=DEBUGGER
+# RUN: %soldb commands 2>&1 | FileCheck %s --check-prefix=COMMANDS
+# RUN: %soldb commands b 2>&1 | FileCheck %s --check-prefix=BREAK
+# RUN: %soldb commands --json 2>&1 | FileCheck %s --check-prefix=COMMANDS-JSON
+# RUN: not %soldb commands nope 2>&1 | FileCheck %s --check-prefix=UNKNOWN
 
 # MAIN-DAG: Usage:
 # MAIN-DAG: SolDB - Ethereum transaction analysis tool
@@ -18,6 +24,8 @@
 # MAIN-DAG: profile
 # MAIN-DAG: debug-diff
 # MAIN-DAG: simulate
+# MAIN-DAG: commands
+# MAIN: `soldb commands` lists the debugger commands
 
 # VERSION: soldb {{[0-9]+\.[0-9]+\.[0-9]+}}
 
@@ -27,6 +35,9 @@
 # TRACE-DAG: --multi-contract
 # TRACE-DAG: --rpc
 # TRACE-DAG: --json
+# TRACE: Debugger commands, for `-i`, `-x '<command>'`, and `--init` files:
+# TRACE: break <target> [if <condition>]
+# TRACE: soldb commands <command>
 
 # PROFILE-DAG: Usage:
 # PROFILE-DAG: TX_HASH
@@ -52,6 +63,8 @@
 # SIMULATE-DAG: FUNCTION_SIGNATURE
 # SIMULATE-DAG: --raw-data
 # SIMULATE-DAG: --fork-url
+# SIMULATE: Debugger commands, for `-i`, `-x '<command>'`, and `--init` files:
+# SIMULATE: reverse-continue
 
 # EVENTS-DAG: Usage:
 # EVENTS-DAG: TX_HASH
@@ -70,3 +83,33 @@
 # BRIDGE-DAG: --port
 # BRIDGE-DAG: --config
 # BRIDGE-DAG: --json
+
+# The commands a session accepts are listed where a session is started, and without one.
+# DEBUGGER: Usage:
+# DEBUGGER: Debugger commands, for `-i`, `-x '<command>'`, and `--init` files:
+# DEBUGGER: Stepping:
+# DEBUGGER: continue {{.*}}run to the next breakpoint, or the end of the trace
+# DEBUGGER: Breakpoints:
+# DEBUGGER: break <target> [if <condition>]
+# DEBUGGER: Variables:
+# DEBUGGER: print[/<format>] <path>
+# DEBUGGER: Example: -x 'break Counter.sol:12' -x continue -x vars --batch
+
+# COMMANDS: Stepping:
+# COMMANDS: goto <step>
+# COMMANDS: Reverse:
+# COMMANDS: Breakpoints:
+# COMMANDS: Inspection:
+# COMMANDS: Variables:
+# COMMANDS: Session:
+# COMMANDS: Aliases:
+
+# BREAK: break <target> [if <condition>]
+# BREAK: aliases: b
+# BREAK: Targets:
+# BREAK: storage <slot>
+
+# COMMANDS-JSON: [{"aliases":["n"],"details":
+# COMMANDS-JSON-SAME: "group":"Stepping","name":"next"
+
+# UNKNOWN: no debugger command `nope`; `soldb commands` lists them
