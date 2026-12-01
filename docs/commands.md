@@ -990,6 +990,17 @@ Print every command with its usage and a line saying what it does, grouped as th
 is; `help <command>` prints one command's usage, aliases, and details, such as the
 breakpoint targets under `help break` or where local values come from under `help vars`.
 
+The same list is available before a session exists, which is where a script that passes
+commands with `-x` needs it:
+
+- `soldb trace --help`, `soldb replay --help`, `soldb simulate --help`, and
+  `soldb run --help` print it after their options.
+- `soldb commands` prints the list, and `soldb commands <command>` what `help <command>`
+  prints. An unknown command is an error.
+- `soldb commands --json` prints the commands as one JSON array, each with its `name`,
+  `aliases`, `usage`, `summary`, `details`, and `group`, for a tool that builds its own
+  description of the debugger.
+
 ### `tui`
 
 Open the full-screen view over this session; `q` there returns to the prompt.

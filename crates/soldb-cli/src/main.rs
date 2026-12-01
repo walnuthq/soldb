@@ -38,7 +38,8 @@ use soldb_ethdebug::{
     EthdebugMetadata, EventEmitter, EventRegistry, SourceMapEnvironment,
 };
 use soldb_repl::{
-    DebuggerCommand, DebuggerInfoCommand, DebuggerState, Level, Output, Renderer, Session,
+    command_spec, CommandSpec, DebuggerCommand, DebuggerInfoCommand, DebuggerState, Level, Output,
+    Renderer, Session, COMMANDS,
 };
 use soldb_rpc::{RpcLog, TraceBackend};
 use std::collections::BTreeSet;
@@ -171,6 +172,7 @@ fn separator(width: usize) -> String {
     name = "soldb",
     version = VERSION,
     about = "SolDB - Ethereum transaction analysis tool",
+    after_help = DEBUGGER_POINTER,
     disable_version_flag = true
 )]
 struct Cli {
@@ -190,6 +192,8 @@ struct Cli {
 enum Command {
     #[command(about = "Run the cross-environment (Stylus) debug bridge server")]
     Bridge(BridgeArgs),
+    #[command(about = "List the debugger commands that `-i`, `-x`, and `--tui` sessions accept")]
+    Commands(CommandsArgs),
     #[command(about = "Compile Solidity contracts with ETHDebug artifacts")]
     Compile(CompileArgs),
     #[command(about = "Compare two source-level debugging experiences")]
@@ -203,18 +207,104 @@ enum Command {
         about = "Decode and display events from transaction logs"
     )]
     ListEvents(ListEventsArgs),
-    #[command(about = "Trace and debug an Ethereum transaction")]
+    #[command(
+        about = "Trace and debug an Ethereum transaction",
+        after_help = debugger_help()
+    )]
     Trace(TraceArgs),
     #[command(
-        about = "Replay a transaction or call from a file written by --save-replay, with no node"
+        about = "Replay a transaction or call from a file written by --save-replay, with no node",
+        after_help = debugger_help()
     )]
     Replay(ReplayArgs),
-    #[command(about = "Run bytecode on a local chain that exists only for this run, with no node")]
+    #[command(
+        about = "Run bytecode on a local chain that exists only for this run, with no node",
+        after_help = debugger_help()
+    )]
     Run(RunArgs),
     #[command(about = "Profile gas by contract, function, and source line")]
     Profile(ProfileArgs),
-    #[command(about = "Simulate and debug an Ethereum transaction")]
+    #[command(
+        about = "Simulate and debug an Ethereum transaction",
+        after_help = debugger_help()
+    )]
     Simulate(SimulateArgs),
+}
+
+/// What the top-level `--help` says about the debugger: its commands belong to a session,
+/// so the subcommand list alone gives no hint that they exist or where they are listed.
+const DEBUGGER_POINTER: &str = "\
+`trace`, `replay`, `simulate`, and `run` open a debugger with `-i`, or run debugger \
+commands with `-x`.
+`soldb commands` lists the debugger commands; `soldb commands <command>` describes one.";
+
+/// What `--help` prints after the options of a command that opens a debugger: every
+/// debugger command, from the table the debugger's own `help` is built from. `-x` takes
+/// these commands, and a reader of `--help` has no session yet in which to type `help`.
+fn debugger_help() -> String {
+    let mut lines =
+        vec!["Debugger commands, for `-i`, `-x '<command>'`, and `--init` files:".to_owned()];
+    lines.extend(debugger_help_lines(None));
+    lines.push(
+        "Example: -x 'break Counter.sol:12' -x continue -x vars --batch; \
+         `soldb commands <command>` describes one command."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+/// The debugger's answer to `help`, or to `help <topic>`, as lines.
+fn debugger_help_lines(topic: Option<&str>) -> Vec<String> {
+    match Session::help(topic) {
+        Output::Help { lines } => lines,
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Args)]
+struct CommandsArgs {
+    /// A debugger command or alias to describe in full, such as `break`; every command
+    /// when omitted.
+    #[arg(value_name = "COMMAND")]
+    command: Option<String>,
+    /// Print the commands as a JSON array: name, aliases, usage, summary, details, group.
+    #[arg(long)]
+    json: bool,
+}
+
+/// `soldb commands`: the debugger's command list without a session, for a reader who is
+/// about to script one with `-x` and has no trace loaded to ask `help` in.
+fn commands_command(args: &CommandsArgs) -> SoldbResult<()> {
+    let topic = args.command.as_deref().map(str::trim);
+    let specs: Vec<&CommandSpec> = match topic {
+        Some(word) => vec![command_spec(word).ok_or_else(|| {
+            soldb_core::SoldbError::Message(format!(
+                "no debugger command `{word}`; `soldb commands` lists them"
+            ))
+        })?],
+        None => COMMANDS.iter().collect(),
+    };
+    if args.json {
+        let commands: Vec<_> = specs
+            .iter()
+            .map(|spec| {
+                json!({
+                    "name": spec.name,
+                    "aliases": spec.aliases,
+                    "usage": spec.usage,
+                    "summary": spec.summary,
+                    "details": spec.details,
+                    "group": spec.group.title(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(commands));
+    } else {
+        for line in debugger_help_lines(topic) {
+            println!("{line}");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -863,6 +953,7 @@ fn main() -> ExitCode {
         Command::ListContracts(args) => list_contracts_command(&args),
         Command::Bridge(args) => bridge_command(&args),
         Command::Compile(args) => compile_command(&args),
+        Command::Commands(args) => commands_command(&args),
         Command::Info(args) => info_command(&args),
     };
 
@@ -3828,6 +3919,52 @@ mod tests {
             "\u{1b}[93mwarning:\u{1b}[0m"
         );
     }
+    #[test]
+    fn help_of_every_command_that_opens_a_debugger_lists_the_debugger_commands() {
+        use clap::CommandFactory;
+
+        let mut cli = super::Cli::command();
+        for name in ["trace", "replay", "simulate", "run"] {
+            let help = cli
+                .find_subcommand_mut(name)
+                .expect("subcommand")
+                .render_help()
+                .to_string();
+            for spec in super::COMMANDS {
+                assert!(
+                    help.contains(&format!("\n  {}", spec.usage)),
+                    "`{name} --help` does not list `{}`",
+                    spec.usage
+                );
+            }
+            assert!(help.contains("soldb commands <command>"));
+        }
+        // A command without a debugger says nothing about one; the top level points at the list.
+        let profile = cli
+            .find_subcommand_mut("profile")
+            .expect("subcommand")
+            .render_help()
+            .to_string();
+        assert!(!profile.contains("Debugger commands"));
+        assert!(cli.render_help().to_string().contains("soldb commands"));
+    }
+
+    #[test]
+    fn commands_describes_one_command_by_name_or_alias_and_refuses_an_unknown_one() {
+        let args = |command: &str, json| super::CommandsArgs {
+            command: Some(command.to_owned()),
+            json,
+        };
+        assert!(super::commands_command(&args("break", false)).is_ok());
+        assert!(super::commands_command(&args("b", true)).is_ok());
+        let error = super::commands_command(&args("nope", false)).expect_err("unknown command");
+        assert!(error.to_string().contains("no debugger command `nope`"));
+        assert_eq!(
+            super::debugger_help_lines(Some("b")),
+            super::debugger_help_lines(Some("break"))
+        );
+    }
+
     use soldb_ethdebug::{find_abi_file, parse_event_abis};
 
     use super::*;
