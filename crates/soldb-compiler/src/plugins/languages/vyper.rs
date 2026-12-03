@@ -107,6 +107,8 @@ struct Module {
 #[derive(Deserialize)]
 struct PcMap {
     pc_ast_map: BTreeMap<usize, (u64, u64)>,
+    #[serde(default)]
+    pc_jump_map: BTreeMap<usize, String>,
 }
 
 struct CompiledVyper<'a> {
@@ -152,12 +154,14 @@ impl<'a> CompiledVyper<'a> {
         let entry_id = self.ast.ast.source_id;
         let mut sources = BTreeMap::new();
         let mut locations = BTreeMap::new();
+        let mut functions = Vec::new();
         for module in std::iter::once(self.ast.ast).chain(self.ast.imports) {
-            let (source, positions) = module.read()?;
-            if sources.insert(module.source_id, source).is_some() {
+            let debug = module.read()?;
+            if sources.insert(module.source_id, debug.source).is_some() {
                 return Err(invalid_output("duplicate source ID in annotated AST"));
             }
-            locations.extend(positions);
+            locations.extend(debug.locations);
+            functions.extend(debug.functions);
         }
         let creation = program(
             name,
@@ -182,6 +186,7 @@ impl<'a> CompiledVyper<'a> {
                 "id": self.integrity,
                 "compiler": {"name": "vyper", "version": version},
                 "sources": sources.into_values().collect::<Vec<_>>(),
+                "soldb": {"vyper": {"functions": functions, "abi": &self.abi}},
             },
             "types": {},
             "pointers": {},
@@ -234,8 +239,14 @@ impl<'a> CompiledVyper<'a> {
 type NodeId = (u64, u64);
 type Locations = BTreeMap<NodeId, Option<SourceLocation>>;
 
+struct ModuleDebug {
+    source: Value,
+    locations: Locations,
+    functions: Vec<Value>,
+}
+
 impl Module {
-    fn read(&self) -> SoldbResult<(Value, Locations)> {
+    fn read(&self) -> SoldbResult<ModuleDebug> {
         // Vyper reads UTF-8 as text with universal newlines. Check the compiler's
         // digest so an edited source cannot be paired silently with stale offsets.
         let contents = fs::read_to_string(&self.resolved_path)
@@ -269,15 +280,63 @@ impl Module {
                 _ => {}
             }
         }
-        Ok((
-            json!({
+        let mut functions = Vec::new();
+        for node in &self.body {
+            if node["ast_type"].as_str() == Some("FunctionDef") {
+                if let Some(function) = self.function(node, &contents, &starts)? {
+                    functions.push(function);
+                }
+            }
+        }
+        Ok(ModuleDebug {
+            source: json!({
                 "id": self.source_id,
                 "path": self.path,
                 "contents": contents,
                 "language": "Vyper",
             }),
             locations,
-        ))
+            functions,
+        })
+    }
+
+    fn function(
+        &self,
+        node: &Value,
+        contents: &str,
+        starts: &[usize],
+    ) -> SoldbResult<Option<Value>> {
+        let Some(span) = node_location(node, self.source_id, contents, starts)? else {
+            return Ok(None);
+        };
+        let Some(first) = node["body"].as_array().and_then(|body| body.first()) else {
+            return Ok(None);
+        };
+        let Some(body) = node_location(first, self.source_id, contents, starts)? else {
+            return Ok(None);
+        };
+        let mut params = Vec::new();
+        if let Some(arguments) = node.pointer("/args/args").and_then(Value::as_array) {
+            for argument in arguments {
+                if let (Some(name), Some(ty)) = (
+                    argument["arg"].as_str(),
+                    node_location(&argument["annotation"], self.source_id, contents, starts)?,
+                ) {
+                    let start = ty.offset as usize;
+                    let end = start + ty.length as usize;
+                    params.push(json!({"name": name, "ty": &contents[start..end]}));
+                }
+            }
+        }
+        Ok(Some(json!({
+            "source_id": self.source_id,
+            "name": node["name"],
+            "declaration_line": node["lineno"],
+            "declaration_start": span.offset,
+            "body_start": body.offset,
+            "body_end": span.offset + span.length,
+            "params": params,
+        })))
     }
 }
 
@@ -338,17 +397,31 @@ fn program(
     if bytes.is_empty() {
         return Err(invalid_output(format!("empty {environment} bytecode")));
     }
-    let mut instructions = Vec::with_capacity(map.pc_ast_map.len());
+    let mut contexts = BTreeMap::new();
     for (pc, id) in map.pc_ast_map {
-        let location = locations
+        if let Some(location) = locations
             .get(&id)
-            .ok_or_else(|| invalid_output(format!("unknown AST node {id:?} at PC {pc}")))?;
-        let Some(location) = location else {
-            continue;
+            .ok_or_else(|| invalid_output(format!("unknown AST node {id:?} at PC {pc}")))?
+        {
+            contexts.insert(pc, (Some(location.clone()), SourceMapJump::Regular));
+        }
+    }
+    for (pc, marker) in map.pc_jump_map {
+        let jump = match marker.as_str() {
+            "i" => SourceMapJump::Into,
+            "o" => SourceMapJump::Out,
+            _ => continue,
         };
+        contexts
+            .entry(pc)
+            .or_insert((None, SourceMapJump::Regular))
+            .1 = jump;
+    }
+    let mut instructions = Vec::with_capacity(contexts.len());
+    for (pc, (code, jump)) in contexts {
         let context = SourceMapContext {
-            code: Some(location.clone()),
-            jump: SourceMapJump::Regular,
+            code,
+            jump,
             modifier_depth: 0,
         };
         let instruction = Instruction::from_bytecode(&bytes, pc, context)
@@ -475,6 +548,7 @@ mod tests {
         ]);
         let map = |entries| PcMap {
             pc_ast_map: BTreeMap::from(entries),
+            pc_jump_map: BTreeMap::new(),
         };
         let make_program = |map| program("C", 0, "id", "call", "0x60015f", map, &locations);
         let output = make_program(map([(0, (0, 0)), (2, (1, 7))])).unwrap();

@@ -2673,6 +2673,22 @@ impl TraceSourceIndex {
     }
 
     fn descriptor_for_calldata(&self, calldata: &str) -> Option<CallDescriptor> {
+        let plugin = soldb_debugger::plugins::languages::language(Some(self.debug.language));
+        if let Some(call) = plugin.external_call(&self.debug.info.compilation, calldata) {
+            return Some(CallDescriptor {
+                name: call.name,
+                params: call
+                    .arguments
+                    .into_iter()
+                    .map(|argument| DecodedCallParam {
+                        name: argument.name,
+                        ty: Some(argument.ty),
+                        raw: argument.value.status == soldb_debugger::DebugValueStatus::Raw,
+                        value: argument.value.display,
+                    })
+                    .collect(),
+            });
+        }
         let selector = selector_from_calldata(calldata)?;
         self.debug.functions.iter().find_map(|function| {
             let signature = source_function_signature(function);

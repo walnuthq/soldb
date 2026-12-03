@@ -20,7 +20,14 @@
 # Stepping from the caller crosses source IDs rather than staying in the entry file.
 # RUN: %soldb run %t/Counter.bin 'next_value()' --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Counter:%t -x 'break Counter.vy:12' -x continue -x step --batch | FileCheck %s --check-prefix=STEP
 # STEP: Breakpoint #1 hit at step {{[0-9]+}}, {{.*}}Counter.vy:12
-# STEP: increment.vy:3  (step
+# STEP: increment.vy:3 in add_one
+
+# A function breakpoint resolves the compiler's declaration in the imported file.
+# RUN: %soldb run %t/Counter.bin 'next_value()' --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Counter:%t -x 'break add_one' -x continue -x bt -x finish --batch | FileCheck %s --check-prefix=FUNCTION
+# FUNCTION: Breakpoint #1 hit at step {{[0-9]+}}, function Counter.add_one at {{.*}}increment.vy:2
+# FUNCTION: #0 add_one at {{.*}}increment.vy:3
+# FUNCTION: #1 next_value
+# FUNCTION: Counter.vy:12 in next_value
 
 # Rebuilding the same contract does not require clearing its artifacts.
 # RUN: %soldb compile %S/Counter.vy --language vyper --compiler %vyper -o %t | FileCheck %s --check-prefix=REBUILD

@@ -6,6 +6,7 @@
 //! any step inside them; this module only words them.
 
 use soldb_core::TransactionTrace;
+use soldb_debugger::plugins::languages::language;
 use soldb_debugger::{
     CallExit, CallNode, ContractDebugInfo, FrameArgument, PlacedLog, SourceFunction, StepMap,
 };
@@ -330,8 +331,22 @@ impl Tree<'_> {
         };
         let call = match input {
             Some(input) => {
-                let call = descriptor_from_source_function(function, input);
-                format_decoded_call(&call.name, &call.params)
+                let plugin = language(Some(contract.language));
+                if let Some(call) = plugin
+                    .external_call(&contract.info.compilation, input)
+                    .filter(|call| call.name == function.name)
+                {
+                    if call.arguments.is_empty() {
+                        format_source_prototype(&function.name, &function.params)
+                    } else {
+                        format_decoded_call(&call.name, &arguments(&call.arguments))
+                    }
+                } else if plugin.uses_solidity_layouts() {
+                    let call = descriptor_from_source_function(function, input);
+                    format_decoded_call(&call.name, &call.params)
+                } else {
+                    format_source_prototype(&function.name, &function.params)
+                }
             }
             None if !node.frame.arguments.is_empty() => {
                 format_decoded_call(&function.name, &arguments(&node.frame.arguments))
@@ -373,12 +388,28 @@ impl Tree<'_> {
             CallExit::Returned(data) => {
                 let data = data.unwrap_or_default();
                 let empty = data.trim_start_matches("0x").is_empty();
-                match declared {
-                    Some((contract, function)) if !function.returns.is_empty() => {
-                        format!("← return ({})", decoded_returns(contract, function, &data))
+                let plugin_output = || {
+                    let (contract, function) = declared?;
+                    let input = self.map.call_input(self.trace, node)?;
+                    language(Some(contract.language))
+                        .external_returns(&contract.info.compilation, &function.name, &input, &data)
+                        .filter(|values| !values.is_empty())
+                };
+                if let Some(values) = plugin_output() {
+                    let shown = values
+                        .iter()
+                        .map(|value| value.value.display.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("← return ({shown})")
+                } else {
+                    match declared {
+                        Some((contract, function)) if !function.returns.is_empty() => {
+                            format!("← return ({})", decoded_returns(contract, function, &data))
+                        }
+                        _ if empty => return Vec::new(),
+                        _ => format!("← return {data}"),
                     }
-                    _ if empty => return Vec::new(),
-                    _ => format!("← return {data}"),
                 }
             }
             CallExit::Reverted(data) => match data {

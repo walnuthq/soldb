@@ -47,13 +47,14 @@ use soldb_ethdebug::{
 
 use crate::condition::Value;
 use crate::decode::{Place, ValueReader};
+use crate::plugins::languages::{language, program_language, source_languages, DebugLanguage};
 use crate::roots::{root_calls, root_index, RootCall};
 use crate::state::StorageWords;
 use crate::types::SourceTypes;
 use crate::{
-    decode_arguments, is_value_type, parse_source_functions, readable_parameter, ArgumentLayout,
-    ArgumentOrder, ByteRange, DebugLocation, DebugValue, DebugValueStatus, DebugVariable,
-    FrameArgument, FrameState, SourceFunction, SourceLocal, SourceParam,
+    decode_arguments, is_value_type, readable_parameter, ArgumentLayout, ArgumentOrder, ByteRange,
+    DebugLocation, DebugValue, DebugValueStatus, DebugVariable, FrameArgument, FrameState,
+    SourceFunction, SourceLocal, SourceParam,
 };
 
 pub use calls::{CallExit, CallNode};
@@ -98,6 +99,8 @@ pub struct ContractDebugInfo {
     /// Decides whether local variables can be inferred from the stack; see
     /// [`StepMap::locals_at`].
     pub code_generator: Option<CodeGenerator>,
+    /// The debugger language plugin that understands this program's declarations.
+    pub language: &'static str,
     /// Byte offsets at which each line of each source starts.
     line_starts: BTreeMap<u64, Vec<usize>>,
     /// Instruction index by program counter.
@@ -213,7 +216,7 @@ pub struct SourceCache {
 #[derive(Debug)]
 struct ReadSource {
     text: String,
-    solidity: bool,
+    language: &'static str,
     functions: Vec<SourceFunction>,
     types: SourceTypes,
     line_starts: Vec<usize>,
@@ -221,24 +224,19 @@ struct ReadSource {
 
 impl SourceCache {
     /// Source `source_id` with `text`, read now unless it was before.
-    fn read(&mut self, source_id: u64, text: &str, solidity: bool) -> Arc<ReadSource> {
+    fn read(&mut self, source_id: u64, text: &str, plugin: &dyn DebugLanguage) -> Arc<ReadSource> {
+        let language = plugin.name();
         let read = self.sources.entry(source_id).or_default();
         if let Some(source) = read
             .iter()
-            .find(|source| source.text == text && source.solidity == solidity)
+            .find(|source| source.text == text && source.language == language)
         {
             return Arc::clone(source);
         }
-        let mut types = SourceTypes::default();
-        let functions = if solidity {
-            types.add_source(source_id, text);
-            parse_source_functions(source_id, text)
-        } else {
-            Vec::new()
-        };
+        let (functions, types) = plugin.scan_source(source_id, text);
         let source = Arc::new(ReadSource {
             text: text.to_owned(),
-            solidity,
+            language,
             functions,
             types,
             line_starts: line_starts(text),
@@ -278,35 +276,26 @@ impl ContractDebugInfo {
         source_contents: BTreeMap<u64, String>,
         cache: &mut SourceCache,
     ) -> Self {
-        // Older artifacts omit the language field. Only run the Solidity source
-        // parser by default where the compiler has not identified another language.
-        let other_languages = info
-            .compilation
-            .get("sources")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|source| {
-                let language = source.get("language")?.as_str()?;
-                if language.eq_ignore_ascii_case("solidity") {
-                    return None;
-                }
-                source.get("id")?.as_u64()
-            })
-            .collect::<FxHashSet<_>>();
+        let main_language = program_language(&info);
+        let declared_languages = source_languages(&info).collect::<FxHashMap<_, _>>();
         let read = source_contents
             .iter()
             .map(|(source_id, text)| {
-                (
-                    *source_id,
-                    cache.read(*source_id, text, !other_languages.contains(source_id)),
-                )
+                let plugin = declared_languages
+                    .get(source_id)
+                    .map_or(main_language, |name| language(Some(name)));
+                (*source_id, cache.read(*source_id, text, plugin))
             })
             .collect::<Vec<_>>();
-        let functions = read
+        let parsed_functions = read
             .iter()
-            .flat_map(|(_, source)| source.functions.iter().cloned())
-            .collect::<Vec<SourceFunction>>();
+            .flat_map(|(_, source)| source.functions.iter().cloned());
+        #[cfg(feature = "vyper")]
+        let functions = parsed_functions
+            .chain(main_language.artifact_functions(&info.compilation))
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "vyper"))]
+        let functions = parsed_functions.collect::<Vec<_>>();
         let mut types = SourceTypes::default();
         for (_, source) in &read {
             types.extend_from(&source.types);
@@ -345,6 +334,7 @@ impl ContractDebugInfo {
         let function_entries = functions
             .iter()
             .enumerate()
+            .filter(|_| main_language.uses_solidity_layouts())
             .filter_map(|(function_index, function)| {
                 earliest_jumpdests
                     .get(&(function.source_id, function.declaration_start))
@@ -363,6 +353,7 @@ impl ContractDebugInfo {
             transient_storage_layout: None,
             errors: Vec::new(),
             code_generator: None,
+            language: main_language.name(),
             line_starts,
             pc_index,
             facts: Vec::new(),
@@ -448,8 +439,11 @@ impl ContractDebugInfo {
         cache: &mut SourceCache,
     ) -> Self {
         for (source_id, text) in sources {
-            self.types
-                .extend_from(&cache.read(source_id, text, true).types);
+            self.types.extend_from(
+                &cache
+                    .read(source_id, text, language(Some(self.language)))
+                    .types,
+            );
         }
         self
     }
@@ -768,8 +762,7 @@ pub struct ResolvedFunction {
 pub struct Frame {
     /// Zero for the transaction's root frame.
     pub depth: u32,
-    /// True for a frame the EVM entered with a call or a creation; false for a Solidity
-    /// internal function inferred from the source spans.
+    /// True for a frame the EVM entered with a call or a creation.
     pub external: bool,
     pub address: Option<String>,
     pub contract_name: Option<String>,
@@ -785,6 +778,8 @@ pub struct Frame {
     /// entry point and the contract's argument order is known. Filled in by
     /// [`StepMap::frame_arguments`]; empty otherwise.
     pub arguments: Vec<FrameArgument>,
+    /// True when the external call's arguments came from calldata, not the stack.
+    pub arguments_from_calldata: bool,
     /// For a root frame, what its top-level call is, when the trace says.
     pub kind: Option<String>,
 }
@@ -1493,6 +1488,9 @@ fn modifier_slots(
 
 /// Whether a contract's variables can be inferred from the stack, or why not.
 fn locals_support(contract: &ContractDebugInfo, evidence: Evidence) -> Result<(), &'static str> {
+    if !language(Some(contract.language)).uses_solidity_layouts() {
+        return Err("this language has no compiler-reported local variable locations");
+    }
     match (contract.code_generator, evidence.layout()) {
         (_, Some(ArgumentLayout::Ordered(ArgumentOrder::FirstOnTop))) => Err(
             "this trace shows the via-IR calling convention, whose stack layout cannot be \
@@ -2003,6 +2001,9 @@ impl StepMap {
                     return None;
                 }
                 let contract = &contracts[step.contract?];
+                if !language(Some(contract.language)).uses_solidity_layouts() {
+                    return None;
+                }
                 let arguments = contract.functions.get(function)?.params.len();
                 let word = trace.steps.step(index - 1).stack().peek(1 + arguments)?;
                 let pc = word.to_u64()?;
@@ -3087,9 +3088,27 @@ impl StepMap {
     /// A frame at `depth` as it stands at its record's last step.
     pub(crate) fn frame_of(&self, depth: usize, record: FrameRecord) -> Frame {
         let info = self.steps[record.last_step];
+        let contract = info.contract.and_then(|index| self.contracts.get(index));
         let location = info
             .location
             .and_then(|location| self.describe(&location, info.generated));
+        let function_name = location
+            .as_ref()
+            .and_then(|location| location.function_name.clone());
+        #[cfg(feature = "vyper")]
+        let function_name = function_name.or_else(|| {
+            let contract = contract?;
+            if language(Some(contract.language)).uses_solidity_layouts() {
+                return None;
+            }
+            // An imported function can leave its caller on a sourceless jump
+            // instruction. Its entry still names the caller.
+            let entry = self.steps.get(record.entry_step)?.location?;
+            contract
+                .functions
+                .get(entry.function?)
+                .map(|function| function.name.clone())
+        });
         Frame {
             depth: depth as u32,
             external: record.external,
@@ -3097,18 +3116,14 @@ impl StepMap {
                 .address
                 .and_then(|index| self.addresses.get(index))
                 .cloned(),
-            contract_name: info
-                .contract
-                .and_then(|index| self.contracts.get(index))
-                .map(|contract| contract.name.clone()),
-            function_name: location
-                .as_ref()
-                .and_then(|location| location.function_name.clone()),
+            contract_name: contract.map(|contract| contract.name.clone()),
+            function_name,
             entry_step: record.entry_step,
             step: record.last_step,
             pc: self.pcs[record.last_step],
             location,
             arguments: Vec::new(),
+            arguments_from_calldata: false,
             kind: self.root_kind(depth, record.entry_step),
         }
     }
@@ -3117,6 +3132,23 @@ impl StepMap {
     /// step; see [`StepMap::frame_arguments`].
     #[must_use]
     pub fn with_arguments(&self, trace: &TransactionTrace, mut frame: Frame) -> Frame {
+        #[cfg(feature = "vyper")]
+        if let Some(contract) = self.contract_at_step(frame.entry_step) {
+            let plugin = language(Some(contract.language));
+            if !plugin.uses_solidity_layouts() {
+                if frame.external && contract.info.environment == "call" {
+                    if let Some(call) = plugin.external_call(
+                        &contract.info.compilation,
+                        self.calldata_at(trace, frame.entry_step),
+                    ) {
+                        frame.function_name = Some(call.name);
+                        frame.arguments = call.arguments;
+                        frame.arguments_from_calldata = true;
+                    }
+                }
+                return frame;
+            }
+        }
         let Some(entry) = trace.steps.get(frame.entry_step) else {
             return frame;
         };

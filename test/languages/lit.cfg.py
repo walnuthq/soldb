@@ -25,8 +25,11 @@ def require_tool(name, executable):
 
 config.substitutions = [
     ("%soldb", require_tool("soldb", os.environ.get("SOLDB_BIN", root / "target/debug/soldb"))),
+    ("%dap-session", shlex.quote(str(root / "test/dap-session.py"))),
+    ("%dap", require_tool("soldb-dap-server", os.environ.get("SOLDB_DAP_BIN", root / "target/debug/soldb-dap-server"))),
     ("%vyper", require_tool("Vyper (set VYPER)", os.environ.get("VYPER", "vyper"))),
     ("FileCheck", require_tool("FileCheck", os.environ.get("FILECHECK", "FileCheck"))),
 ]
 require_tool("jq", "jq")
 config.available_features.add("soldb")
+config.available_features.add("soldb-dap")

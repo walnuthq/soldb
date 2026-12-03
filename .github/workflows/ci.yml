@@ -53,8 +53,8 @@ jobs:
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
           python -m pip install lit vyper==0.4.3
 
-      - name: Build soldb
-        run: cargo build --locked --bin soldb
+      - name: Build soldb and the debug adapter
+        run: cargo build --locked --bin soldb --bin soldb-dap-server
 
       - name: Test Vyper source debugging
         run: lit -v -j1 test/languages

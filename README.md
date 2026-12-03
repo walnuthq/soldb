@@ -462,8 +462,9 @@ direction. See [docs/commands.md](https://github.com/walnuthq/soldb/blob/main/do
 
 ## Source languages
 
-Solidity is supported natively. The [Vyper language plugin](docs/languages.md)
-adds source stepping and line breakpoints using Vyper's compiler-generated maps.
+Vyper support is experimental. The debugger supports source stepping, function
+breakpoints, and typed call arguments. See the [language plugin docs](docs/languages.md)
+for setup and how to add another language.
 
 ## Interop
 

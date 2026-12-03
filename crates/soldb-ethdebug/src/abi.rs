@@ -449,11 +449,24 @@ fn encode_uint_arg(arg_type: &str, value: &str) -> SoldbResult<String> {
 }
 
 fn encode_int_arg(arg_type: &str, value: &str) -> SoldbResult<String> {
-    validate_int_type(arg_type)?;
+    let bits = validate_int_type(arg_type)?;
     let parsed = value
         .parse::<i128>()
         .map_err(|error| SoldbError::Message(format!("Invalid int value '{value}': {error}")))?;
-    Ok(format!("{:064x}", parsed as u128))
+    if bits < 128 {
+        let limit = 1_i128 << (bits - 1);
+        if parsed < -limit || parsed >= limit {
+            return Err(SoldbError::Message(format!(
+                "Int value does not fit int{bits}: {value}"
+            )));
+        }
+    }
+    let padding = if parsed < 0 {
+        "ffffffffffffffffffffffffffffffff"
+    } else {
+        "00000000000000000000000000000000"
+    };
+    Ok(format!("{padding}{:032x}", parsed as u128))
 }
 
 fn encode_address_arg(value: &str) -> SoldbResult<String> {
@@ -529,9 +542,8 @@ fn validate_uint_type(arg_type: &str) -> SoldbResult<u16> {
     validate_int_bit_width(arg_type.strip_prefix("uint").unwrap_or_default(), "uint")
 }
 
-fn validate_int_type(arg_type: &str) -> SoldbResult<()> {
-    validate_int_bit_width(arg_type.strip_prefix("int").unwrap_or_default(), "int")?;
-    Ok(())
+fn validate_int_type(arg_type: &str) -> SoldbResult<u16> {
+    validate_int_bit_width(arg_type.strip_prefix("int").unwrap_or_default(), "int")
 }
 
 fn validate_int_bit_width(width: &str, label: &str) -> SoldbResult<u16> {
@@ -838,6 +850,20 @@ mod tests {
             .expect("calldata"),
             "0x60fe47b10000000000000100000000000000000000000000000000000000000000000000"
         );
+    }
+
+    #[test]
+    fn signed_arguments_are_sign_extended_to_a_full_word() {
+        assert_eq!(
+            super::encode_int_arg("int168", "-1").unwrap(),
+            "f".repeat(64)
+        );
+        assert_eq!(
+            super::encode_int_arg("int8", "-128").unwrap(),
+            format!("{}80", "f".repeat(62))
+        );
+        assert!(super::encode_int_arg("int8", "128").is_err());
+        assert!(super::encode_int_arg("int8", "-129").is_err());
     }
 
     #[test]

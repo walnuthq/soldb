@@ -13,6 +13,9 @@ categories.workspace = true
 [lib]
 doctest = false
 
+[features]
+vyper = []
+
 [dependencies]
 rustc-hash.workspace = true
 serde.workspace = true

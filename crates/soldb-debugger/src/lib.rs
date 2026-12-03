@@ -21,6 +21,8 @@ use soldb_core::{encode_hex, Bytes, EvmWord, StepSnapshot, StepView, Transaction
 use soldb_ethdebug::{decode_value, parse_word, EthdebugInfo, VariableLocation, Word};
 
 use crate::decode::ValueReader;
+#[cfg(feature = "vyper")]
+use crate::plugins::languages::{language, program_language, source_languages};
 use crate::stepping::calldata_for_step;
 
 pub mod condition;
@@ -28,6 +30,7 @@ pub mod debug_diff;
 mod decode;
 pub mod format;
 mod locals;
+pub mod plugins;
 mod roots;
 pub mod state;
 pub mod stepping;
@@ -103,10 +106,28 @@ impl DebugSession {
         ethdebug: EthdebugInfo,
         source_contents: BTreeMap<u64, String>,
     ) {
-        self.functions = source_contents
-            .iter()
-            .flat_map(|(source_id, source)| parse_source_functions(*source_id, source))
-            .collect();
+        #[cfg(feature = "vyper")]
+        {
+            let main_language = program_language(&ethdebug);
+            let declared_languages = source_languages(&ethdebug).collect::<BTreeMap<_, _>>();
+            self.functions = source_contents
+                .iter()
+                .flat_map(|(id, source)| {
+                    let plugin = declared_languages
+                        .get(id)
+                        .map_or(main_language, |name| language(Some(name)));
+                    plugin.scan_source(*id, source).0
+                })
+                .chain(main_language.artifact_functions(&ethdebug.compilation))
+                .collect();
+        }
+        #[cfg(not(feature = "vyper"))]
+        {
+            self.functions = source_contents
+                .iter()
+                .flat_map(|(id, source)| parse_source_functions(*id, source))
+                .collect();
+        }
         self.ethdebug = Some(ethdebug);
         self.source_contents = source_contents;
     }
