@@ -2,7 +2,7 @@
 name = "soldb-compiler"
 version.workspace = true
 edition.workspace = true
-description = "solc invocation, ETHDebug artifact discovery, and deploy helpers for SolDB"
+description = "Language compiler plugins, debug artifact discovery, and deploy helpers for SolDB"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -16,6 +16,7 @@ doctest = false
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 soldb-core.workspace = true
 soldb-ethdebug.workspace = true
 soldb-rpc.workspace = true

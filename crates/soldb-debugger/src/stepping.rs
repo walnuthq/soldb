@@ -213,6 +213,7 @@ pub struct SourceCache {
 #[derive(Debug)]
 struct ReadSource {
     text: String,
+    solidity: bool,
     functions: Vec<SourceFunction>,
     types: SourceTypes,
     line_starts: Vec<usize>,
@@ -220,16 +221,25 @@ struct ReadSource {
 
 impl SourceCache {
     /// Source `source_id` with `text`, read now unless it was before.
-    fn read(&mut self, source_id: u64, text: &str) -> Arc<ReadSource> {
+    fn read(&mut self, source_id: u64, text: &str, solidity: bool) -> Arc<ReadSource> {
         let read = self.sources.entry(source_id).or_default();
-        if let Some(source) = read.iter().find(|source| source.text == text) {
+        if let Some(source) = read
+            .iter()
+            .find(|source| source.text == text && source.solidity == solidity)
+        {
             return Arc::clone(source);
         }
         let mut types = SourceTypes::default();
-        types.add_source(source_id, text);
+        let functions = if solidity {
+            types.add_source(source_id, text);
+            parse_source_functions(source_id, text)
+        } else {
+            Vec::new()
+        };
         let source = Arc::new(ReadSource {
             text: text.to_owned(),
-            functions: parse_source_functions(source_id, text),
+            solidity,
+            functions,
             types,
             line_starts: line_starts(text),
         });
@@ -268,9 +278,30 @@ impl ContractDebugInfo {
         source_contents: BTreeMap<u64, String>,
         cache: &mut SourceCache,
     ) -> Self {
+        // Older artifacts omit the language field. Only run the Solidity source
+        // parser by default where the compiler has not identified another language.
+        let other_languages = info
+            .compilation
+            .get("sources")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|source| {
+                let language = source.get("language")?.as_str()?;
+                if language.eq_ignore_ascii_case("solidity") {
+                    return None;
+                }
+                source.get("id")?.as_u64()
+            })
+            .collect::<FxHashSet<_>>();
         let read = source_contents
             .iter()
-            .map(|(source_id, text)| (*source_id, cache.read(*source_id, text)))
+            .map(|(source_id, text)| {
+                (
+                    *source_id,
+                    cache.read(*source_id, text, !other_languages.contains(source_id)),
+                )
+            })
             .collect::<Vec<_>>();
         let functions = read
             .iter()
@@ -417,7 +448,8 @@ impl ContractDebugInfo {
         cache: &mut SourceCache,
     ) -> Self {
         for (source_id, text) in sources {
-            self.types.extend_from(&cache.read(source_id, text).types);
+            self.types
+                .extend_from(&cache.read(source_id, text, true).types);
         }
         self
     }

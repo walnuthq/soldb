@@ -35,6 +35,30 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace --all-targets
 
+  vyper:
+    name: lit (Vyper)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq llvm
+          LLVM_BIN="$(dirname "$(find /usr/lib/llvm-* -name FileCheck | sort -V | tail -1)")"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          python -m pip install lit vyper==0.4.3
+
+      - name: Build soldb
+        run: cargo build --locked --bin soldb
+
+      - name: Test Vyper source debugging
+        run: lit -v -j1 test/languages
+
   wasm:
     # The library crates and the `soldb-wasm` bindings must keep building for
     # `wasm32-unknown-unknown`. Linting on the target catches code that only compiles

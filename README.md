@@ -460,6 +460,11 @@ direction. See [docs/commands.md](https://github.com/walnuthq/soldb/blob/main/do
 - `crates/soldb-bridge`: bridge server for cross-environment Solidity and Stylus debugging.
 - `crates/soldb-dap`: Debug Adapter Protocol server for editor integrations.
 
+## Source languages
+
+Solidity is supported natively. The [Vyper language plugin](docs/languages.md)
+adds source stepping and line breakpoints using Vyper's compiler-generated maps.
+
 ## Interop
 
 Applications increasingly span several execution environments. SolDB keeps Solidity
@@ -499,6 +504,8 @@ the runner at your own build:
 ```bash
 ./test/run-tests.sh SOLC_PATH=/path/to/solidity/build/solc/solc
 ```
+
+The [Vyper suite](docs/languages.md#test-the-plugins) runs without Anvil or solc.
 
 ### Coverage
 
