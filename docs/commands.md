@@ -657,12 +657,22 @@ says so rather than reading the caller's words as them.
 Code from the via-IR pipeline, and from any IR-based compiler, lays the stack out as its
 optimizer sees fit, so nothing is inferred for it: a program loaded from ETHDebug is taken
 to come from via-IR, and a trace whose calling convention shows the via-IR order overrides
-whatever the artifact says. `vars` and `print` then say why, rather than reporting an
-empty scope:
+whatever the artifact says. A legacy source map does not settle it, because solc writes
+one from either pipeline. What does is the contract's `metadata` entry in `combined.json`,
+where the compiler records `viaIR` in its settings when that pipeline ran; `soldb compile
+--legacy` asks for it. A `combined.json` built without `metadata` leaves the pipeline
+unknown, and locals are then inferred only if the trace itself proved the legacy calling
+convention. `vars` and `print` say why, rather than reporting an empty scope or reading
+slots the code never used:
 
 ```text
 soldb> vars
 Variables: locals are unavailable here: this contract was compiled through the via-IR pipeline, whose stack layout cannot be recovered without compiler-reported variable locations
+```
+
+```text
+soldb> vars
+Variables: locals are unavailable here: the code generator of this contract is not known and only solc's legacy pipeline keeps variables at fixed stack slots (add `metadata` to the `--combined-json` outputs to record which one ran)
 ```
 
 That is a limitation of the debug info, not of the lookup, and it is worth telling apart
