@@ -1,0 +1,15 @@
+# REQUIRES: soldb
+# RUN: not %soldb compile %S/Counter.vy --language imagine -o %t 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+# UNKNOWN: unknown language `imagine`
+# UNKNOWN: use `--language` with one of: solidity, vyper
+
+# RUN: not %soldb compile %S/Counter.vy --compiler %t-missing-vyper -o %t 2>&1 | FileCheck %s --check-prefix=MISSING
+# MISSING: could not find Vyper compiler
+# MISSING: pass its executable with `--compiler`
+
+# RUN: not %soldb compile %S/Counter.vy --legacy --compiler %vyper -o %t 2>&1 | FileCheck %s --check-prefix=LEGACY
+# LEGACY: Solidity-specific compile options cannot be used with `vyper`
+
+# RUN: not %soldb compile %S/Bad.vy --compiler %vyper -o %t 2>&1 | FileCheck %s --check-prefix=INVALID
+# INVALID: Vyper compilation failed
+# INVALID: 'undefined_name' has not been declared

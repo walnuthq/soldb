@@ -429,6 +429,7 @@ impl StepMap {
             pc: self.pcs[step],
             location: None,
             arguments: Vec::new(),
+            arguments_from_calldata: false,
             kind: None,
         }
     }

@@ -1,0 +1,20 @@
+# REQUIRES: soldb, soldb-dap
+# RUN: rm -rf %t
+# RUN: %soldb compile %S/Counter.vy --compiler %vyper -o %t
+# RUN: %soldb run %t/Counter.bin 'next_value()' --save-trace %t.trace
+# RUN: jq -n --arg dir %t '{contracts: [{address:"0x5fbdb2315678afecb367f032d93f642f64180aa3", name:"Counter", debug_dir:$dir}]}' > %t.contracts.json
+
+# The editor can stop in the caller, step into the imported helper and out again.
+# RUN: python3 %dap-session %dap %t.trace %t.contracts.json break %S/Counter.vy:12 continue stepIn stepOut | FileCheck %s
+# CHECK: breakpoint: {{.*}}Counter.vy:12 verified=True
+# CHECK: stopped: breakpoint
+# CHECK-NEXT: frame: next_value {{.*}}Counter.vy:12
+# CHECK: stopped: step
+# CHECK-NEXT: frame: add_one {{.*}}increment.vy:3
+# CHECK: stopped: step
+# CHECK-NEXT: frame: next_value {{.*}}Counter.vy:12
+
+# RUN: python3 %dap-session %dap %t.trace %t.contracts.json break-function Counter.add_one continue | FileCheck %s --check-prefix=FUNCTION
+# FUNCTION: function breakpoint: Counter.add_one verified=True
+# FUNCTION: stopped: breakpoint
+# FUNCTION-NEXT: frame: add_one {{.*}}increment.vy:3

@@ -1,6 +1,6 @@
 """Drives soldb-dap-server over stdio and prints the stack after every stop.
 
-usage: dap-session.py SERVER TRACE CONTRACTS [next | continue | break FILE:LINE]...
+usage: dap-session.py SERVER TRACE CONTRACTS [next | continue | break FILE:LINE | break-function NAME]...
 
 Launches TRACE with the CONTRACTS mapping, then runs each command. Every stop prints
 `stopped: <reason>`, then one `frame: <name> <source>:<line>` line per frame, innermost
@@ -51,6 +51,11 @@ for command in args:
         path, line = next(args).rsplit(":", 1)
         body = send("setBreakpoints", {"source": {"path": path}, "breakpoints": [{"line": int(line)}]})
         print(f"breakpoint: {path}:{line} verified={body['breakpoints'][0]['verified']}")
+        continue
+    if command == "break-function":
+        name = next(args)
+        body = send("setFunctionBreakpoints", {"breakpoints": [{"name": name}]})
+        print(f"function breakpoint: {name} verified={body['breakpoints'][0]['verified']}")
         continue
     send(command, {"threadId": 1})
     stack()

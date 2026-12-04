@@ -1,0 +1,13 @@
+# REQUIRES: soldb
+# RUN: rm -rf %t
+# RUN: %soldb compile %S/Values.vy --compiler %vyper -o %t
+# RUN: %soldb run --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Values:%t -x 'break Values.show' -x continue -x bt --batch --save-trace %t.trace -- %t/Values.bin 'show(int168,string,bytes)' -12500000000 'hello world' 0xdeadbeef | FileCheck %s
+# CHECK: amount: -1.25
+# CHECK: Breakpoint #1 hit at step {{[0-9]+}}, function Values.show
+# CHECK-NOT: frame arguments are read off the stack
+# CHECK: show(amount = -1.25, text = "hello world", payload = 0xdeadbeef)
+# RUN: jq -e '.success' %t.trace
+
+# RUN: %soldb run --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Values:%t -- %t/Values.bin 'show(int168,string,bytes)' -12500000000 'hello world' 0xdeadbeef | FileCheck %s --check-prefix=SUMMARY
+# SUMMARY: show(decimal amount = -1.25, string text = "hello world", bytes payload = 0xdeadbeef)
+# SUMMARY: return (-1.25)

@@ -25,6 +25,9 @@ mod profile;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
+use soldb_compiler::plugins::languages::{
+    select_language, CompileRequest, BUILTIN_LANGUAGES, SOLIDITY,
+};
 use soldb_core::{
     encode_hex, opcode, EvmWord, ExecutionLog, SoldbResult, StepView, TransactionTrace,
 };
@@ -194,7 +197,7 @@ enum Command {
     Bridge(BridgeArgs),
     #[command(about = "List the debugger commands that `-i`, `-x`, and `--tui` sessions accept")]
     Commands(CommandsArgs),
-    #[command(about = "Compile Solidity contracts with ETHDebug artifacts")]
+    #[command(about = "Compile contracts with source-level debug artifacts")]
     Compile(CompileArgs),
     #[command(about = "Compare two source-level debugging experiences")]
     DebugDiff(DebugDiffArgs),
@@ -341,13 +344,15 @@ struct BridgeArgs {
 #[derive(Debug, Args)]
 struct CompileArgs {
     contract_file: Option<String>,
-    #[arg(
-        long = "solc",
-        alias = "solc-path",
-        short = 's',
-        default_value = "solc"
-    )]
-    solc_path: String,
+    /// Source language. If omitted, inferred from the input file extension.
+    #[arg(long)]
+    language: Option<String>,
+    /// Path to the selected language's compiler executable.
+    #[arg(long, conflicts_with = "solc_path")]
+    compiler: Option<String>,
+    /// Path to the Solidity compiler (defaults to solc).
+    #[arg(long = "solc", alias = "solc-path", short = 's')]
+    solc_path: Option<String>,
     #[arg(long = "output-dir", short = 'o', default_value = "./out")]
     output_dir: String,
     #[arg(long)]
@@ -1080,12 +1085,44 @@ fn compile_project_layout(args: &CompileArgs) -> soldb_compiler::ProjectLayout {
 }
 
 fn compile_command(args: &CompileArgs) -> SoldbResult<()> {
+    let plugin = select_language(
+        BUILTIN_LANGUAGES,
+        args.language
+            .as_deref()
+            .or_else(|| args.contract_file.is_none().then_some(SOLIDITY)),
+        Path::new(args.contract_file.as_deref().unwrap_or_default()),
+    )?;
+    let solidity = plugin.name() == SOLIDITY;
+    if !solidity
+        && (args.solc_path.is_some()
+            || args.legacy
+            || args.dual_compile
+            || args.verify_version
+            || args.save_config
+            || args.base_path.is_some()
+            || !args.include_paths.is_empty()
+            || !args.remappings.is_empty()
+            || args.no_project)
+    {
+        return Err(soldb_core::SoldbError::WithHelp {
+            message: format!(
+                "Solidity-specific compile options cannot be used with `{}`",
+                plugin.name()
+            ),
+            help: "use `--compiler` to select the compiler executable".to_owned(),
+        });
+    }
     let mut config = soldb_compiler::CompilerConfig::with_paths(
-        args.solc_path.clone(),
+        args.compiler
+            .as_deref()
+            .or(args.solc_path.as_deref())
+            .unwrap_or("solc"),
         &args.output_dir,
         &args.production_dir,
     );
-    config.project = compile_project_layout(args);
+    if solidity {
+        config.project = compile_project_layout(args);
+    }
 
     if args.verify_version {
         let info = config.verify_solc_version();
@@ -1171,7 +1208,7 @@ fn compile_command(args: &CompileArgs) -> SoldbResult<()> {
                 Err(error) => println!("Production build failed: {error}"),
             }
             match &result.debug {
-                Ok(debug) => print_compile_result(debug),
+                Ok(debug) => print_compile_result(debug, true),
                 Err(error) => {
                     let build = if args.legacy {
                         "Source map"
@@ -1189,25 +1226,33 @@ fn compile_command(args: &CompileArgs) -> SoldbResult<()> {
     let result = if args.legacy {
         config.compile_with_source_maps(contract_file, None)?
     } else {
-        config.compile_with_ethdebug(contract_file, None)?
+        plugin.compile(CompileRequest {
+            source: Path::new(contract_file),
+            compiler: args.compiler.as_deref().or(args.solc_path.as_deref()),
+            output_dir: &config.debug_output_dir,
+            project: &config.project,
+        })?
     };
     if args.json {
         print_json(&result)?;
     } else {
-        print_compile_result(&result);
+        if !solidity && !result.stderr.trim().is_empty() {
+            eprint!("{}", result.stderr);
+        }
+        print_compile_result(&result, solidity);
     }
     Ok(())
 }
 
-fn print_compile_result(result: &soldb_compiler::CompilationResult) {
-    if result.files.combined_json.is_some() {
+fn print_compile_result(result: &soldb_compiler::CompilationResult, native_ethdebug: bool) {
+    if !native_ethdebug || result.files.combined_json.is_some() {
         println!("Source map compilation successful");
     } else {
         println!("ETHDebug compilation successful");
     }
     println!("Output directory: {}", result.output_dir.display());
-    if result.files.ethdebug.is_some() {
-        println!("  - ethdebug.json");
+    if let Some(path) = &result.files.ethdebug {
+        println!("  - {}", path.display());
     }
     if let Some(path) = &result.files.combined_json {
         println!("  - {}", path.display());
@@ -1422,7 +1467,7 @@ fn present_simulation(
                 &display_function_name,
             );
         }
-        let source_indexes = interactive_simulation_source_indexes(view, contract_address);
+        let source_indexes = interactive_simulation_source_indexes(view, &trace);
         run_debugger_session(trace, source_indexes, view.chain_storage(), &view.session)?;
     } else if view.json {
         return Err(json_needs_session());
@@ -1720,12 +1765,13 @@ fn interactive_trace_source_indexes(
             &args.source_path,
         ),
         contract_address.map(String::as_str),
+        is_deployment(trace),
     )
 }
 
 fn interactive_simulation_source_indexes(
     args: &SimulationView,
-    contract_address: &str,
+    trace: &TransactionTrace,
 ) -> Vec<TraceSourceIndex> {
     source_indexes_for_specs(
         resolve_contract_specs_reporting(
@@ -1733,19 +1779,40 @@ fn interactive_simulation_source_indexes(
             args.contracts.as_deref(),
             &args.source_path,
         ),
-        Some(contract_address),
+        Some(&args.contract_address),
+        is_deployment(trace),
     )
 }
 
+fn is_deployment(trace: &TransactionTrace) -> bool {
+    trace.to_addr.is_none() && trace.contract_address.is_some()
+}
+
 /// Loads every contract's debug info, the one deployed at `contract_address` first so it
-/// is the default wherever a single contract is needed.
+/// is the default wherever a single contract is needed. A deployment's root
+/// executes creation bytecode, not the runtime code at the resulting address.
 fn source_indexes_for_specs(
     specs: Vec<ResolvedContractSpec>,
     contract_address: Option<&str>,
+    creation: bool,
 ) -> Vec<TraceSourceIndex> {
+    let constructor = if creation {
+        spec_for_address(&specs, contract_address)
+    } else {
+        None
+    };
     let mut indexes = specs
         .iter()
-        .filter_map(load_source_index)
+        .filter_map(|spec| {
+            if constructor == Some(spec) {
+                report_source_index(
+                    spec,
+                    TraceSourceIndex::load_required(spec, SourceMapEnvironment::Creation),
+                )
+            } else {
+                load_source_index(spec)
+            }
+        })
         .collect::<Vec<_>>();
     if let Some(contract_address) = contract_address {
         if let Some(position) = indexes.iter().position(|index| {
@@ -2289,7 +2356,7 @@ fn summary_step_map(
     specs: &[ResolvedContractSpec],
     root_address: Option<&str>,
 ) -> StepMap {
-    let contracts = source_indexes_for_specs(specs.to_vec(), root_address)
+    let contracts = source_indexes_for_specs(specs.to_vec(), root_address, is_deployment(trace))
         .into_iter()
         .map(|index| index.debug)
         .collect();
@@ -2533,9 +2600,20 @@ struct TraceSourceIndex {
 
 impl TraceSourceIndex {
     fn load(spec: &ResolvedContractSpec) -> SoldbResult<Self> {
-        Self::load_environment(spec, SourceMapEnvironment::Runtime)?.ok_or_else(|| {
+        Self::load_required(spec, SourceMapEnvironment::Runtime)
+    }
+
+    fn load_required(
+        spec: &ResolvedContractSpec,
+        environment: SourceMapEnvironment,
+    ) -> SoldbResult<Self> {
+        Self::load_environment(spec, environment)?.ok_or_else(|| {
+            let environment = match environment {
+                SourceMapEnvironment::Creation => "creation",
+                SourceMapEnvironment::Runtime => "runtime",
+            };
             soldb_core::SoldbError::Message(format!(
-                "no ETHDebug or legacy runtime source map found in `{}`",
+                "no ETHDebug or legacy {environment} source map found in `{}`",
                 spec.debug_dir.display()
             ))
         })
@@ -2595,6 +2673,22 @@ impl TraceSourceIndex {
     }
 
     fn descriptor_for_calldata(&self, calldata: &str) -> Option<CallDescriptor> {
+        let plugin = soldb_debugger::plugins::languages::language(Some(self.debug.language));
+        if let Some(call) = plugin.external_call(&self.debug.info.compilation, calldata) {
+            return Some(CallDescriptor {
+                name: call.name,
+                params: call
+                    .arguments
+                    .into_iter()
+                    .map(|argument| DecodedCallParam {
+                        name: argument.name,
+                        ty: Some(argument.ty),
+                        raw: argument.value.status == soldb_debugger::DebugValueStatus::Raw,
+                        value: argument.value.display,
+                    })
+                    .collect(),
+            });
+        }
         let selector = selector_from_calldata(calldata)?;
         self.debug.functions.iter().find_map(|function| {
             let signature = source_function_signature(function);
@@ -3274,7 +3368,14 @@ struct ResolvedContractSpec {
 /// Reports go to stderr so `--json` output stays pipeable, and each spec is reported only
 /// once because a single run resolves the same spec from several places.
 fn load_source_index(spec: &ResolvedContractSpec) -> Option<TraceSourceIndex> {
-    match TraceSourceIndex::load(spec) {
+    report_source_index(spec, TraceSourceIndex::load(spec))
+}
+
+fn report_source_index(
+    spec: &ResolvedContractSpec,
+    result: SoldbResult<TraceSourceIndex>,
+) -> Option<TraceSourceIndex> {
+    match result {
         Ok(index) => Some(index),
         Err(error) => {
             report_once(

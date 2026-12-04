@@ -313,8 +313,10 @@ impl Session {
         if frames.is_empty() {
             return message(Level::Warning, "No trace loaded.");
         }
-        let show_warning =
-            !self.arguments_warning_shown && frames.iter().any(|frame| !frame.arguments.is_empty());
+        let show_warning = !self.arguments_warning_shown
+            && frames
+                .iter()
+                .any(|frame| !frame.arguments.is_empty() && !frame.arguments_from_calldata);
         let (warning, note) = if show_warning {
             self.arguments_warning_shown = true;
             (

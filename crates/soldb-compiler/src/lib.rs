@@ -1,4 +1,4 @@
-//! Driving `solc` and discovering the ETHDebug artifacts it produces.
+//! Driving language compilers and discovering the debug artifacts they produce.
 //!
 //! This crate compiles Solidity with debug info enabled, locates the resulting
 //! artifacts, and provides the deploy helpers behind local auto-deploy workflows.
@@ -30,6 +30,8 @@ use serde_json::{json, Value};
 use soldb_core::{SoldbError, SoldbResult};
 use soldb_ethdebug::{canonical_abi_input_type, encode_abi_arguments, AbiInput};
 use soldb_rpc::{HttpJsonRpcClient, RpcReceipt};
+
+pub mod plugins;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompilerConfig {

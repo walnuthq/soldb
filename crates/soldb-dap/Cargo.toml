@@ -23,7 +23,7 @@ replay = ["soldb-rpc/replay"]
 serde.workspace = true
 serde_json.workspace = true
 soldb-core.workspace = true
-soldb-debugger.workspace = true
+soldb-debugger = { workspace = true, features = ["vyper"] }
 soldb-ethdebug.workspace = true
 soldb-repl.workspace = true
 soldb-rpc.workspace = true

@@ -1,0 +1,39 @@
+# REQUIRES: soldb
+# RUN: rm -rf %t
+# RUN: %soldb compile %S/Counter.vy --compiler %vyper -o %t --json > %t.json
+# RUN: jq -c '[.success, .files.contracts.Counter.abi | if type == "string" then split("/")[-1] else . end]' %t.json | FileCheck %s --check-prefix=COMPILE
+# COMPILE: [true,"Counter.abi"]
+# RUN: jq -c '[.compilation.compiler.name, ([.compilation.sources[].language] | unique)]' %t/ethdebug_resources.json | FileCheck %s --check-prefix=LANGUAGE
+# LANGUAGE: ["vyper",["Vyper"]]
+
+# The constructor and the deployed function stop in different programs.
+# RUN: %soldb run %t/Counter.bin --deploy --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Counter:%t -x 'break Counter.vy:8' -x continue -x list --batch | FileCheck %s --check-prefix=CONSTRUCTOR
+# CONSTRUCTOR: Breakpoint #1 hit at step {{[0-9]+}}, {{.*}}Counter.vy:8
+# CONSTRUCTOR: self.counter = 41
+
+# RUN: %soldb run %t/Counter.bin 'next_value()' --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Counter:%t -x 'break increment.vy:3' -x continue -x list --batch --save-trace %t.trace | FileCheck %s --check-prefix=IMPORTED
+# IMPORTED: Breakpoint #1 hit at step {{[0-9]+}}, {{.*}}increment.vy:3
+# IMPORTED: return amount + 1
+# RUN: jq -c '[.success, .output]' %t.trace | FileCheck %s --check-prefix=RESULT
+# RESULT: [true,"0x000000000000000000000000000000000000000000000000000000000000002a"]
+
+# Stepping from the caller crosses source IDs rather than staying in the entry file.
+# RUN: %soldb run %t/Counter.bin 'next_value()' --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Counter:%t -x 'break Counter.vy:12' -x continue -x step --batch | FileCheck %s --check-prefix=STEP
+# STEP: Breakpoint #1 hit at step {{[0-9]+}}, {{.*}}Counter.vy:12
+# STEP: increment.vy:3 in add_one
+
+# A function breakpoint resolves the compiler's declaration in the imported file.
+# RUN: %soldb run %t/Counter.bin 'next_value()' --ethdebug-dir 0x5fbdb2315678afecb367f032d93f642f64180aa3:Counter:%t -x 'break add_one' -x continue -x bt -x finish --batch | FileCheck %s --check-prefix=FUNCTION
+# FUNCTION: Breakpoint #1 hit at step {{[0-9]+}}, function Counter.add_one at {{.*}}increment.vy:2
+# FUNCTION: #0 add_one at {{.*}}increment.vy:3
+# FUNCTION: #1 next_value
+# FUNCTION: Counter.vy:12 in next_value
+
+# Rebuilding the same contract does not require clearing its artifacts.
+# RUN: %soldb compile %S/Counter.vy --language vyper --compiler %vyper -o %t | FileCheck %s --check-prefix=REBUILD
+# REBUILD: Source map compilation successful
+
+# RUN: mkdir -p %t/mixed
+# RUN: touch %t/mixed/combined.json
+# RUN: not %soldb compile %S/Counter.vy --compiler %vyper -o %t/mixed 2>&1 | FileCheck %s --check-prefix=MIXED
+# MIXED: use a separate output directory for each Vyper contract
