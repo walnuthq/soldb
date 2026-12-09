@@ -40,8 +40,8 @@ feature:
 
 | package | output | REVM | size | budget |
 | --- | --- | --- | --- | --- |
-| lean | `crates/soldb-wasm/pkg/` | no | about 435 KB, 185 KB gzipped | 445,000 bytes |
-| replay-capable | `crates/soldb-wasm/pkg-replay/` | yes | about 1,035 KB, 440 KB gzipped | 1,100,000 bytes |
+| lean | `crates/soldb-wasm/pkg/` | no | about 710 KB, 295 KB gzipped | 730,000 bytes |
+| replay-capable | `crates/soldb-wasm/pkg-replay/` | yes | about 1,306 KB, 545 KB gzipped | 1,340,000 bytes |
 
 Both export `Trace` and `version()`; only the replay-capable one exports `Replay`.
 `replayAvailable()` tells a host which it loaded. Pick the lean package when every node
@@ -94,6 +94,8 @@ throw a JavaScript `Error` whose message is the debugger's own error text.
 | `trace.stepCount()` | number of opcode steps |
 | `trace.step(index)` | one step as JSON, or `undefined` past the end |
 | `trace.formatCommands(commands)` | `type format` and `type summary` commands, one per line as in a `.soldbinit`; answers as JSON |
+| `trace.provideCode(address, code)` | the deployed code of `address` as `eth_getCode` returns it, which holds the contract's immutables |
+| `trace.state(index)` | the attached contract's state variables at a step as JSON, or `undefined` past the end; see below |
 | `trace.summary()` | header as JSON: hash, parties, gas, status, backend, capabilities, step count, attached debug info |
 | `trace.toJson()` | the trace as JSON, the input `fromJson` accepts and the native CLI's `--save-trace` writes |
 | `trace.free()` | release the trace; it lives outside the JavaScript heap |
@@ -132,15 +134,45 @@ its steps carry source spans and variables:
 {
   "name": "Counter",
   "metadata": { "...": "the parsed ethdebug.json or ethdebug_resources.json" },
+  "compilation": { "...": "the parsed ethdebug_compilation.json" },
   "program": { "...": "the parsed Counter_ethdebug-runtime.json" },
   "sources": { "0": "pragma solidity ^0.8.0; ..." },
   "abi": [ { "type": "function", "name": "increment", "...": "..." } ]
 }
 ```
 
-`name`, `metadata`, and `program` are required. `sources` maps ETHDebug source ids to
-file contents; any id it leaves out falls back to the source the compilation metadata
+`name`, `metadata`, and `program` are required. `compilation` holds the separate
+compilation record; older compilers embed it in `metadata`, so it can be omitted for
+those artifacts. `sources` maps ETHDebug source ids to file contents; any id it leaves
+out falls back to the source the compilation metadata
 embeds, when the compiler inlined it. `abi` is accepted but not required for stepping.
+`address` is where the contract is deployed, whose code holds its immutables; without it,
+the account whose storage a step runs in is used. `storageLayout` is the parsed
+`<Contract>_storage.json`, for compilers that do not list the state variables in the
+program-level context.
+
+### State
+
+`state(index)` gives the attached contract's state variables at a step, the way the
+CLI's `vars` lists them:
+
+```json
+{
+  "origin": "ethdebug",
+  "variables": [
+    {"name": "total", "type": "uint256", "slot": "0x1", "offset": 0, "inCode": false,
+     "value": "7", "status": "decoded", "source": "trace"}
+  ]
+}
+```
+
+With a compiler that lists the state variables in the program-level context of the
+program, `origin` is `ethdebug` and every variable is read through the pointer the
+compiler gave it: no storage layout is needed. Otherwise it is `storageLayout`, read
+through the attached `storageLayout`, or `null` when neither is there. Storage is what
+the trace recorded, so a slot the transaction never touched is reported as unknown
+rather than zero. Immutables live in the deployed code: fetch it with `eth_getCode` and
+pass it to `provideCode` first, otherwise they are reported as unavailable.
 
 ### Example
 
@@ -172,6 +204,7 @@ const trace = Trace.fromTransaction(
 const counter = {
   name: "Counter",
   metadata: JSON.parse(await file("out/ethdebug_resources.json")),
+  compilation: JSON.parse(await file("out/ethdebug_compilation.json")),
   program: JSON.parse(await file("out/Counter_ethdebug-runtime.json")),
   sources: { 0: await file("Counter.sol") },
   abi: JSON.parse(await file("out/Counter.abi")),
@@ -403,6 +436,10 @@ Where the bytes go, from a build with symbol names kept:
   iterator and collection code they instantiate. The lean budget was raised from
   400,000 to 445,000 bytes for them, after cutting what did not need to be there:
   answers built as `serde_json::Value`s, and 128-bit division.
+- `state()` adds about 270 KB to each package. It brings in the step map and storage
+  tape, which follow the storage account across calls, delegate calls and reverts.
+  It also reads the type and pointer tables, resolves the pointers against recorded
+  values, and decodes those values. The step map is the same one the CLI uses.
 - Gating REVM behind the `replay` feature did not shrink the lean package by itself,
   because the linker had already been discarding unreachable replay code; it saved
   compile time and dependencies. The size-oriented build profile is what brought the

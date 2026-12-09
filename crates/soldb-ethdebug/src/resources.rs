@@ -1049,14 +1049,18 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::{Resources, TypeDocument, TypeReference};
-    use crate::pointers::{dereference, Location, Machine};
+    use super::{Resources, StateValue, TypeDocument, TypeReference};
+    use crate::abi::keccak256;
+    use crate::metadata::{parse_context_variables, ContextVariable, EthdebugInfo};
+    use crate::pointers::{dereference, Location, Machine, Pointer, StorageMachine};
     use crate::storage_layout::{mapping_slot, parse_word, StorageLayout, Word};
 
     const FIXTURE: &str =
         include_str!("../../../test/fixtures/ethdebug-resources/ethdebug_resources.json");
     const LAYOUT: &str =
         include_str!("../../../test/fixtures/ethdebug-resources/Resources_storage.json");
+    const PROGRAM: &str =
+        include_str!("../../../test/fixtures/ethdebug-resources/Resources_ethdebug-runtime.json");
 
     fn fixture() -> Resources {
         let value: Value = serde_json::from_str(FIXTURE).expect("fixture json");
@@ -1471,5 +1475,228 @@ mod tests {
         assert!(resources
             .type_document("t_struct$_Point_$12_storage")
             .is_some());
+    }
+
+    fn program() -> EthdebugInfo {
+        let resources: Value = serde_json::from_str(FIXTURE).expect("fixture json");
+        let program: Value = serde_json::from_str(PROGRAM).expect("program json");
+        EthdebugInfo::from_artifacts("Resources", "call", &resources, &program).expect("program")
+    }
+
+    #[test]
+    fn the_program_context_lists_the_state_variables() {
+        let program = program();
+        let layout = layout();
+        let mut expected = layout
+            .variables
+            .iter()
+            .map(|variable| variable.label.clone())
+            .collect::<Vec<_>>();
+        // The transient variable follows, then the immutable the runtime code reads.
+        expected.push("scratch".to_owned());
+        expected.push("createdAt".to_owned());
+        assert_eq!(
+            program
+                .state_variables
+                .iter()
+                .map(ContextVariable::name)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let flag = &program.state_variables[3];
+        assert_eq!(flag.identifier.as_deref(), Some("flag"));
+        assert_eq!(
+            flag.declaration
+                .as_ref()
+                .map(|declaration| declaration.source_id),
+            Some(0)
+        );
+        assert_eq!(
+            flag.type_reference().expect("type"),
+            Some(TypeReference::Id("t_bool".to_owned()))
+        );
+        assert!(matches!(
+            flag.parsed_pointer().expect("pointer"),
+            Some(Pointer::Region(_))
+        ));
+        let balances = program
+            .state_variables
+            .iter()
+            .find(|variable| variable.identifier.as_deref() == Some("balances"))
+            .expect("balances");
+        // A mapping is listed with the region of its base slot; a struct with a reference
+        // to the template of its type, the slot bound.
+        assert!(matches!(
+            balances.parsed_pointer().expect("pointer"),
+            Some(Pointer::Region(_))
+        ));
+        let origin = program
+            .state_variables
+            .iter()
+            .find(|variable| variable.identifier.as_deref() == Some("origin"))
+            .expect("origin");
+        assert!(matches!(
+            origin.parsed_pointer().expect("pointer"),
+            Some(Pointer::Scope { .. })
+        ));
+
+        // A compiler that does not emit the context lists nothing; a context of the wrong
+        // shape is an error rather than a guess.
+        assert!(parse_context_variables(&json!({"instructions": []}))
+            .expect("no context")
+            .is_empty());
+        assert!(parse_context_variables(&json!({"context": {"code": {}}}))
+            .expect("no variables")
+            .is_empty());
+        assert!(parse_context_variables(&json!({"context": {"variables": 1}})).is_err());
+        assert!(parse_context_variables(&json!({"context": {"variables": [{}]}})).is_err());
+        assert!(
+            parse_context_variables(&json!({"context": {"variables": [{"identifier": ""}]}}))
+                .is_err()
+        );
+        assert!(parse_context_variables(
+            &json!({"context": {"variables": [{"declaration": {"source": {}}}]}})
+        )
+        .is_err());
+        let declared_only = parse_context_variables(&json!({"context": {"variables": [
+            {"declaration": {"source": {"id": 0}, "range": {"offset": 5, "length": 3}}}
+        ]}}))
+        .expect("declaration only");
+        assert_eq!(declared_only[0].name(), "<declared at 0:5>");
+    }
+
+    #[test]
+    fn state_variables_are_read_through_their_context() {
+        let resources = fixture();
+        let program = program();
+        let mut packed = [0_u8; 32];
+        for (index, element) in [1_u8, 2, 3, 4].into_iter().enumerate() {
+            // Two-byte elements packed from the least significant byte.
+            packed[31 - index * 2] = element;
+        }
+        let mut origin = [0_u8; 32];
+        origin[31] = 1; // x
+        origin[30] = 2; // y
+        let mut text = [0_u8; 32];
+        text[..2].copy_from_slice(b"hi");
+        text[31] = 4;
+        let values_data = keccak256(&word(7));
+        let mut second_value = values_data;
+        second_value[31] += 1;
+        let mut packed_slot = [0_u8; 32];
+        packed_slot[30] = 1; // flag
+        packed_slot[31] = 9; // small
+        let storage = Storage(
+            [
+                (word(2), packed_slot),
+                (word(5), origin),
+                (word(6), packed),
+                (word(7), word(2)),
+                (values_data, word(10)),
+                (second_value, word(20)),
+                (word(9), text),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let read = |identifier: &str| -> Vec<StateValue> {
+            let variable = program
+                .state_variables
+                .iter()
+                .find(|variable| variable.identifier.as_deref() == Some(identifier))
+                .expect(identifier);
+            let ty = variable.type_reference().expect("type").expect("typed");
+            let pointer = variable.parsed_pointer().expect("pointer").expect("closed");
+            resources
+                .read_variable(&ty, &pointer, &storage)
+                .expect(identifier)
+        };
+        let shown = |values: Vec<StateValue>| {
+            values
+                .into_iter()
+                .map(|value| format!("{}={}", value.name, value.display))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(read("flag")), ["=true"]);
+        assert_eq!(shown(read("small")), ["=9"]);
+        assert_eq!(shown(read("origin")), ["x=1", "y=2"]);
+        assert_eq!(
+            shown(read("packed")),
+            ["item=1", "item=2", "item=3", "item=4"]
+        );
+        // The length region is bookkeeping; the elements are read at keccak256(slot).
+        assert_eq!(shown(read("values")), ["item=10", "item=20"]);
+        assert_eq!(shown(read("text")), ["=\"hi\""]);
+        // A mapping's base slot holds no value; its entries need a key.
+        let balances = read("balances");
+        assert_eq!(balances.len(), 1);
+        assert!(
+            !balances[0].available && balances[0].display.contains("key"),
+            "{}",
+            balances[0].display
+        );
+        // A slot the machine never recorded is reported, not read as zero.
+        let total = read("total");
+        assert_eq!(total.len(), 1);
+        assert!(
+            !total[0].available && total[0].display.contains("slot"),
+            "{}",
+            total[0].display
+        );
+    }
+
+    #[test]
+    fn immutables_are_read_from_the_code() {
+        let resources = fixture();
+        let program = program();
+        let created_at = program
+            .state_variables
+            .iter()
+            .find(|variable| variable.identifier.as_deref() == Some("createdAt"))
+            .expect("createdAt");
+        let ty = created_at.type_reference().expect("type").expect("typed");
+        let pointer = created_at
+            .parsed_pointer()
+            .expect("pointer")
+            .expect("closed");
+        let no_state = StorageMachine {
+            storage: &|_| None,
+            transient: None,
+            code: None,
+        };
+        let regions =
+            super::dereference_pointer(&pointer, &resources.pointers, &no_state).expect("regions");
+        assert_eq!(regions.len(), 1);
+        assert_eq!(
+            (regions[0].location, regions[0].length),
+            (Location::Code, 32)
+        );
+        // The deployed code, with the value filled into the copy the region covers.
+        let offset = usize::try_from(regions[0].offset).expect("offset");
+        let mut code = vec![0_u8; offset + 64];
+        code[offset..offset + 32].copy_from_slice(&word(1234));
+        let read = |code: Option<&[u8]>| {
+            let machine = StorageMachine {
+                storage: &|_| None,
+                transient: None,
+                code,
+            };
+            resources
+                .read_variable(&ty, &pointer, &machine)
+                .expect("createdAt")
+        };
+        let values = read(Some(&code));
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            (values[0].display.as_str(), values[0].available),
+            ("1234", true)
+        );
+        // Without the code, the value is reported missing.
+        let values = read(None);
+        assert!(
+            !values[0].available && values[0].display.contains("code"),
+            "{}",
+            values[0].display
+        );
     }
 }
