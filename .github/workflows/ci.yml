@@ -143,8 +143,8 @@ jobs:
           - version: "0.8.36"
             binary: solc-linux-amd64-v0.8.36+commit.8a079791
             sha256: c8d35afdddc3cd2743ee88b8f25e0fecd16e2bdd5f2120f37e52cd9cc45ae0e6
-          # The newest release, resolved from the solc binaries list when the job runs.
-          - version: latest
+          # The fixtures and examples still constrain Solidity to 0.8.x.
+          - version: latest-0.8
     steps:
       - uses: actions/checkout@v5
 
@@ -175,14 +175,16 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
 
-          if [ "$ETHDEBUG_SOLC_VERSION" = latest ]; then
+          if [ "$ETHDEBUG_SOLC_VERSION" = latest-0.8 ]; then
             # Assigned first so that `set -e` stops the step when the lookup fails.
             latest="$(curl -fsSL https://binaries.soliditylang.org/linux-amd64/list.json | jq -er '
-              .latestRelease as $v
-              | first(.builds[] | select(.version == $v))
+              (.releases | keys | map(select(test("^0\\.8\\.[0-9]+$")))
+                | max_by(split(".") | map(tonumber))) as $v
+              | .releases[$v] as $path
+              | first(.builds[] | select(.path == $path))
               | "\(.version) \(.path) \(.sha256 | ltrimstr("0x"))"')"
             read -r ETHDEBUG_SOLC_VERSION ETHDEBUG_SOLC_BINARY ETHDEBUG_SOLC_SHA256 <<<"$latest"
-            echo "::notice title=solc latest::Testing against solc $ETHDEBUG_SOLC_VERSION"
+            echo "::notice title=solc latest-0.8::Testing against solc $ETHDEBUG_SOLC_VERSION"
           fi
 
           # ETHDebug compiler under test (matrixed).
