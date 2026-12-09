@@ -690,6 +690,7 @@ contract C {
         };
         let call_fee = span("uint256 f = fee(a);");
         let info = EthdebugInfo {
+            state_variables: Vec::new(),
             compilation: serde_json::Value::Null,
             contract_name: "C".to_owned(),
             environment: "runtime".to_owned(),
@@ -883,6 +884,7 @@ contract G {
             ],
             sources: BTreeMap::from([(0, "G.sol".to_owned())]),
             variable_locations: BTreeMap::new(),
+            state_variables: Vec::new(),
         };
         ContractDebugInfo::new(
             Some(ROOT),

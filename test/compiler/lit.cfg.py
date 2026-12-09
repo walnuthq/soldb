@@ -97,6 +97,25 @@ def solc_emits_resource_tables(path):
         return False
 
 
+def solc_emits_program_context(path):
+    """Whether the compiler lists the state variables in the program-level context of a
+    program, which arrives after the type and pointer tables do. Tests that read it gate
+    on `solc-ethdebug-program-context`."""
+    program = probe(
+        path,
+        [
+            "--via-ir", "--debug-info", "ethdebug,ast-id", "--experimental",
+            "--ethdebug-program-runtime",
+        ],
+        "Probe_ethdebug-runtime.json",
+    )
+    try:
+        variables = program["context"]["variables"]
+    except (KeyError, TypeError):
+        return False
+    return any(variable.get("identifier") == "x" for variable in variables)
+
+
 def solc_separates_compilation(path):
     """Whether resources omit compilation and the compiler writes it separately."""
     flags = ["--experimental", "--ethdebug-resources", "--ethdebug-compilation"]
@@ -168,6 +187,9 @@ if compiler in ("solc", "both"):
     if solc_emits_layout_templates(solc):
         config.available_features.add("solc-ethdebug-layout-templates")
         lit_config.note("solc emits layout-qualified pointer templates")
+    if solc_emits_program_context(solc):
+        config.available_features.add("solc-ethdebug-program-context")
+        lit_config.note("solc lists the state variables in the program-level context")
 if compiler == "both":
     config.available_features.add("compiler-diff")
 config.available_features.add("soldb")
