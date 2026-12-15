@@ -3,19 +3,21 @@
 //! returned or reverted with, and where a failed transaction's revert started.
 //!
 //! The frames are [`StepMap::call_tree`]'s, so they are the frames `backtrace` shows at
-//! any step inside them; this module only words them.
+//! any step inside them, and what each was passed and returned is read by
+//! [`StepMap::decoded_call_tree`], as the `calltree` command reads it; this module only
+//! words them.
 
 use soldb_core::TransactionTrace;
 use soldb_debugger::plugins::languages::language;
 use soldb_debugger::{
-    CallExit, CallNode, ContractDebugInfo, FrameArgument, PlacedLog, SourceFunction, StepMap,
+    CallExit, CallTree, CallValue, ContractDebugInfo, DebugValueStatus, FrameArgument, PlacedLog,
+    SourceFunction, StepMap,
 };
-use soldb_ethdebug::{ErrorRegistry, EventEmitter, EventRegistry};
+use soldb_ethdebug::{ErrorRegistry, EventRegistry};
 
 use crate::{
-    decode_calldata_word, descriptor_from_source_function, dim, error_color, event_color,
-    format_decoded_call, format_raw_stack, format_source_prototype, format_trace_event,
-    function_color, info, number_color, CallDescriptor, DecodedCallParam,
+    dim, error_color, event_color, format_decoded_call, format_raw_stack, format_source_prototype,
+    format_trace_event, function_color, info, number_color, CallDescriptor, DecodedCallParam,
 };
 
 /// What the summary needs besides the trace and its map.
@@ -44,32 +46,29 @@ pub(crate) fn call_tree_lines(
     map: &StepMap,
     context: &CallTreeContext,
 ) -> Vec<String> {
-    let nodes = map.call_tree(trace);
-    let origin = map.revert_origin(trace, &nodes);
-    let logs = map.logs(trace);
-    let mut emitted = vec![Vec::new(); nodes.len()];
-    let mut unplaced = Vec::new();
-    for log in &logs {
-        match log.step.and_then(|step| innermost_node(&nodes, step)) {
-            Some(node) => emitted[node].push(log),
-            None => unplaced.push(log),
-        }
-    }
+    let decoded = map.decoded_call_tree(trace);
+    let origin = decoded.revert_origin;
     let tree = Tree {
         trace,
         map,
-        nodes: &nodes,
+        tree: &decoded,
         context,
-        children: children_of(&nodes),
-        emitted,
-        origin_node: origin.and_then(|step| innermost_node(&nodes, step)),
-        origin,
     };
     let mut lines = Vec::new();
-    for root in (0..nodes.len()).filter(|&index| nodes[index].parent.is_none()) {
+    for (root, _) in decoded
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.parent.is_none())
+    {
         lines.extend(tree.root(root));
     }
-    lines.extend(unplaced.into_iter().map(|log| tree.emit_line(log, 1)));
+    lines.extend(
+        decoded
+            .unplaced_logs
+            .iter()
+            .map(|log| tree.emit_line(&decoded.logs[*log], 1)),
+    );
     let mut number = 0;
     let mut output = lines
         .into_iter()
@@ -95,32 +94,26 @@ pub(crate) fn call_tree_lines(
 struct Tree<'a> {
     trace: &'a TransactionTrace,
     map: &'a StepMap,
-    nodes: &'a [CallNode],
+    /// The calls, with what each was passed, returned, and emitted.
+    tree: &'a CallTree,
     context: &'a CallTreeContext<'a>,
-    children: Vec<Vec<usize>>,
-    /// The logs each frame emitted itself, in the order emitted.
-    emitted: Vec<Vec<&'a PlacedLog>>,
-    origin: Option<usize>,
-    /// The innermost frame the revert started in.
-    origin_node: Option<usize>,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
     /// A top-level call: its dispatcher, then the function it selected, level with it,
     /// and the function's callees under it.
     fn root(&self, index: usize) -> Vec<Line> {
-        let node = &self.nodes[index];
+        let node = &self.tree.nodes[index];
         let name = node
             .frame
             .contract_name
             .clone()
             .unwrap_or_else(|| self.context.root_name.to_owned());
         let mut lines = vec![numbered(0, format!("{name}::runtime_dispatcher"))];
-        let input = self.map.call_input(self.trace, node);
-        let selected = self.selected_function(index);
+        let selected = self.tree.calls[index].selected;
         match selected {
             Some(function) => {
-                let line = self.function_line(function, input.as_deref(), false);
+                let line = self.function_line(function, Some(index), false);
                 lines.push(numbered(0, line));
                 lines.extend(self.body(function, 1));
                 lines.extend(self.inlined_lines(index, 1));
@@ -133,20 +126,8 @@ impl Tree<'_> {
                 lines.extend(self.body(index, 1));
             }
         }
-        lines.extend(self.exit_lines(index, selected, 1));
+        lines.extend(self.exit_lines(index, 1));
         lines
-    }
-
-    /// The function an external call's dispatcher handed it to: the frame's only callee,
-    /// when that is a function of its own code. Code laid out in line is not a callee.
-    fn selected_function(&self, index: usize) -> Option<usize> {
-        let mut called = self.children[index]
-            .iter()
-            .copied()
-            .filter(|callee| !self.nodes[*callee].inlined);
-        let only = called.next().filter(|_| called.next().is_none())?;
-        let callee = &self.nodes[only];
-        (!callee.frame.external && self.source_function(only).is_some()).then_some(only)
     }
 
     /// Code of another function laid out in line in a frame: its prototype and where it
@@ -168,9 +149,10 @@ impl Tree<'_> {
     /// The functions laid out in line in `index` itself, for a frame whose calls are
     /// shown as another's.
     fn inlined_lines(&self, index: usize, level: usize) -> Vec<Line> {
-        self.children[index]
+        self.tree.calls[index]
+            .callees
             .iter()
-            .filter(|callee| self.nodes[**callee].inlined)
+            .filter(|callee| self.tree.nodes[**callee].inlined)
             .filter_map(|callee| self.inlined_line(*callee, level))
             .collect()
     }
@@ -178,7 +160,7 @@ impl Tree<'_> {
     /// What a frame did, one level in: its callees, and the revert that started in it.
     fn body(&self, index: usize, level: usize) -> Vec<Line> {
         let mut lines = self.callees(index, level);
-        if self.origin_node == Some(index) {
+        if self.tree.revert_call == Some(index) {
             lines.push(plain(level, self.origin_line()));
         }
         lines
@@ -188,20 +170,21 @@ impl Tree<'_> {
     /// identical calls in a row shown once.
     fn callees(&self, index: usize, level: usize) -> Vec<Line> {
         let mut blocks = Vec::<(Vec<Line>, usize)>::new();
-        let mut logs = self.emitted[index].iter().peekable();
-        for &callee in &self.children[index] {
-            let entered = self.nodes[callee].frame.entry_step;
+        let mut logs = self.emitted(index).peekable();
+        for &callee in &self.tree.calls[index].callees {
+            let entered = self.tree.nodes[callee].frame.entry_step;
             while let Some(log) = logs.next_if(|log| log.step < Some(entered)) {
                 blocks.push((vec![self.emit_line(log, level)], 1));
             }
-            if self.nodes[callee].inlined {
+            if self.tree.nodes[callee].inlined {
                 if let Some(line) = self.inlined_line(callee, level) {
                     blocks.push((vec![line], 1));
                 }
                 continue;
             }
             let block = self.callee(callee, level);
-            let leaf = self.children[callee].is_empty() && self.emitted[callee].is_empty();
+            let leaf = self.tree.calls[callee].callees.is_empty()
+                && self.tree.calls[callee].logs.is_empty();
             match blocks.last_mut() {
                 Some((last, count)) if leaf && *last == block => *count += 1,
                 _ => blocks.push((block, 1)),
@@ -219,10 +202,15 @@ impl Tree<'_> {
             .collect()
     }
 
+    /// The logs `index` emitted itself, in the order emitted.
+    fn emitted(&self, index: usize) -> impl Iterator<Item = &'a PlacedLog> + 'a {
+        let tree = self.tree;
+        tree.calls[index].logs.iter().map(|log| &tree.logs[*log])
+    }
+
     /// The events `index` emitted itself, for a frame whose calls are shown as another's.
     fn emit_lines(&self, index: usize, level: usize) -> Vec<Line> {
-        self.emitted[index]
-            .iter()
+        self.emitted(index)
             .map(|log| self.emit_line(log, level))
             .collect()
     }
@@ -232,7 +220,7 @@ impl Tree<'_> {
     fn emit_line(&self, log: &PlacedLog, level: usize) -> Line {
         let event = event_color(format_trace_event(
             &log.log,
-            self.emitter(log),
+            self.map.log_emitter(log),
             self.context.events,
         ));
         let undone = if log.reverted {
@@ -243,36 +231,16 @@ impl Tree<'_> {
         plain(level, format!("{event} {}{undone}", dim("[event]")))
     }
 
-    /// Whose code emitted `log`: the contract the `LOG` step runs, which under a
-    /// `DELEGATECALL` is not the account the log is emitted for, or the address of code
-    /// without debug info. A log the recording does not place has only its account.
-    fn emitter<'a>(&'a self, log: &'a PlacedLog) -> EventEmitter<'a> {
-        let Some(step) = log.step else {
-            return EventEmitter::Address(&log.log.address);
-        };
-        match (
-            self.map.contract_at_step(step),
-            self.map.executing_address(step),
-        ) {
-            (Some(contract), _) => EventEmitter::Contract {
-                name: &contract.name,
-                address: contract.address.as_deref(),
-            },
-            (None, Some(address)) => EventEmitter::Address(address),
-            (None, None) => EventEmitter::Unknown,
-        }
-    }
-
     fn callee(&self, index: usize, level: usize) -> Vec<Line> {
-        let node = &self.nodes[index];
+        let node = &self.tree.nodes[index];
         if !node.frame.external {
             return self.internal_function(index, level);
         }
-        let input = self.map.call_input(self.trace, node);
-        let selected = self.selected_function(index);
+        let input = self.tree.calls[index].input.as_deref();
+        let selected = self.tree.calls[index].selected;
         let mut lines = match selected {
             Some(function) => {
-                let line = self.function_line(function, input.as_deref(), false);
+                let line = self.function_line(function, Some(index), false);
                 let contract = node.frame.contract_name.as_deref().unwrap_or("");
                 let mut lines = vec![numbered(level, format!("{contract}::{line}"))];
                 lines.extend(self.body(function, level + 1));
@@ -281,19 +249,19 @@ impl Tree<'_> {
                 lines
             }
             None => {
-                let mut lines = vec![numbered(level, self.unknown_call(index, input.as_deref()))];
+                let mut lines = vec![numbered(level, self.unknown_call(index, input))];
                 lines.extend(self.body(index, level + 1));
                 lines
             }
         };
-        lines.extend(self.exit_lines(index, selected, level + 1));
+        lines.extend(self.exit_lines(index, level + 1));
         lines
     }
 
     /// A function entered by a jump: its line, the entry stack when its arguments could
     /// not be read, its callees, and what it returned.
     fn internal_function(&self, index: usize, level: usize) -> Vec<Line> {
-        let node = &self.nodes[index];
+        let node = &self.tree.nodes[index];
         let mut lines = vec![numbered(level, self.function_line(index, None, true))];
         // A modifier is not entered by a call, so no entry stack holds its parameters.
         let has_params = self.source_function(index).is_some_and(|(_, function)| {
@@ -319,9 +287,11 @@ impl Tree<'_> {
     }
 
     /// A function's line: its name and arguments, `[internal]` for one entered by a jump
-    /// and `[modifier]` for a modifier, and where it is declared.
-    fn function_line(&self, index: usize, input: Option<&str>, internal: bool) -> String {
-        let node = &self.nodes[index];
+    /// and `[modifier]` for a modifier, and where it is declared. The arguments are read
+    /// from the calldata of `call`, the external call that selected the function, when
+    /// there is one and its input is known, and are the frame's otherwise.
+    fn function_line(&self, index: usize, call: Option<usize>, internal: bool) -> String {
+        let node = &self.tree.nodes[index];
         let Some((contract, function)) = self.source_function(index) else {
             return node
                 .frame
@@ -329,25 +299,19 @@ impl Tree<'_> {
                 .clone()
                 .unwrap_or_else(|| "<unknown>".to_owned());
         };
-        let call = match input {
-            Some(input) => {
-                let plugin = language(Some(contract.language));
-                if let Some(call) = plugin
-                    .external_call(&contract.info.compilation, input)
-                    .filter(|call| call.name == function.name)
-                {
-                    if call.arguments.is_empty() {
-                        format_source_prototype(&function.name, &function.params)
-                    } else {
-                        format_decoded_call(&call.name, &arguments(&call.arguments))
-                    }
-                } else if plugin.uses_solidity_layouts() {
-                    let call = descriptor_from_source_function(function, input);
-                    format_decoded_call(&call.name, &call.params)
-                } else {
-                    format_source_prototype(&function.name, &function.params)
-                }
+        let from_calldata = call
+            .map(|call| &self.tree.calls[call])
+            .filter(|call| call.input.is_some());
+        let call = match from_calldata {
+            // A language that does not lay calldata out as Solidity does, and whose own
+            // ABI read nothing from it, shows the declaration alone.
+            Some(call)
+                if !language(Some(contract.language)).uses_solidity_layouts()
+                    && call.arguments.iter().all(|value| value.value.is_none()) =>
+            {
+                format_source_prototype(&function.name, &function.params)
             }
+            Some(call) => format_decoded_call(&function.name, &call_params(&call.arguments)),
             None if !node.frame.arguments.is_empty() => {
                 format_decoded_call(&function.name, &arguments(&node.frame.arguments))
             }
@@ -364,7 +328,7 @@ impl Tree<'_> {
     /// A call into code without debug info: the account and the selector it was called
     /// with.
     fn unknown_call(&self, index: usize, input: Option<&str>) -> String {
-        let frame = &self.nodes[index].frame;
+        let frame = &self.tree.nodes[index].frame;
         let account = frame
             .contract_name
             .clone()
@@ -381,39 +345,34 @@ impl Tree<'_> {
     }
 
     /// How an external call ended, decoded against the function it ran when it is known.
-    fn exit_lines(&self, index: usize, selected: Option<usize>, level: usize) -> Vec<Line> {
-        let node = &self.nodes[index];
-        let declared = selected.and_then(|selected| self.source_function(selected));
-        let text = match self.map.call_exit(self.trace, node) {
+    fn exit_lines(&self, index: usize, level: usize) -> Vec<Line> {
+        let call = &self.tree.calls[index];
+        let Some(exit) = &call.exit else {
+            return Vec::new();
+        };
+        let text = match exit {
             CallExit::Returned(data) => {
-                let data = data.unwrap_or_default();
-                let empty = data.trim_start_matches("0x").is_empty();
-                let plugin_output = || {
-                    let (contract, function) = declared?;
-                    let input = self.map.call_input(self.trace, node)?;
-                    language(Some(contract.language))
-                        .external_returns(&contract.info.compilation, &function.name, &input, &data)
-                        .filter(|values| !values.is_empty())
-                };
-                if let Some(values) = plugin_output() {
-                    let shown = values
+                let data = data.as_deref().unwrap_or_default();
+                if call.language_returns {
+                    // A language's own ABI gives the values without their declarations.
+                    let shown = call
+                        .returns
                         .iter()
-                        .map(|value| value.value.display.as_str())
+                        .filter_map(|value| value.value.as_deref())
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("← return ({shown})")
+                } else if !call.returns.is_empty() {
+                    // Decoded against the function the call selected, when it declares any.
+                    format!("← return ({})", returned(&call.returns))
+                } else if data.trim_start_matches("0x").is_empty() {
+                    return Vec::new();
                 } else {
-                    match declared {
-                        Some((contract, function)) if !function.returns.is_empty() => {
-                            format!("← return ({})", decoded_returns(contract, function, &data))
-                        }
-                        _ if empty => return Vec::new(),
-                        _ => format!("← return {data}"),
-                    }
+                    format!("← return {data}")
                 }
             }
             CallExit::Reverted(data) => match data {
-                Some(data) => match self.context.errors.decode(&data) {
+                Some(data) => match self.context.errors.decode(data) {
                     Some(decoded) => error_color(format!("← revert {decoded}")),
                     None if data.trim_start_matches("0x").is_empty() => {
                         error_color("← revert".to_owned())
@@ -428,38 +387,19 @@ impl Tree<'_> {
         vec![plain(level, text)]
     }
 
-    /// What an internal function returned, when it returned at all.
+    /// What an internal function returned, when it returned at all: the values where
+    /// the stack heights around the call prove them, the declarations otherwise.
     fn returned_line(&self, index: usize) -> Option<String> {
-        let (contract, function) = self.source_function(index)?;
-        if function.returns.is_empty() {
-            return None;
-        }
-        let values = self.map.returned_values(self.trace, &self.nodes[index])?;
-        let shown = if values.len() == function.returns.len() {
-            values
-                .iter()
-                .map(|value| labelled(&value.ty, &value.name, Some(&value.value.display)))
-                .collect::<Vec<_>>()
-        } else {
-            function
-                .returns
-                .iter()
-                .map(|value| {
-                    labelled(
-                        &value.ty,
-                        contract.return_name(function, value).unwrap_or_default(),
-                        None,
-                    )
-                })
-                .collect()
-        };
-        Some(format!("← return ({})", shown.join(", ")))
+        let call = &self.tree.calls[index];
+        call.exit.as_ref()?;
+        (!call.returns.is_empty()).then(|| format!("← return ({})", returned(&call.returns)))
     }
 
     /// Where the revert of a failed transaction started.
     fn origin_line(&self) -> String {
         let location = self
-            .origin
+            .tree
+            .revert_origin
             .and_then(|step| self.map.location(step))
             .map(|location| format!(" at {}:{}", location.path, location.line))
             .unwrap_or_default();
@@ -468,33 +408,8 @@ impl Tree<'_> {
 
     /// The parsed declaration of the function a frame runs, with the contract it is in.
     fn source_function(&self, index: usize) -> Option<(&ContractDebugInfo, &SourceFunction)> {
-        let id = self.nodes[index].function?;
-        let contract = self.map.contracts().get(id.contract)?;
-        Some((contract, contract.functions.get(id.function)?))
+        self.tree.source_function(self.map, index)
     }
-}
-
-/// Each node's callees, in the order they were entered.
-fn children_of(nodes: &[CallNode]) -> Vec<Vec<usize>> {
-    let mut children = vec![Vec::new(); nodes.len()];
-    for (index, node) in nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            children[parent].push(index);
-        }
-    }
-    children
-}
-
-/// The deepest frame `step` ran in.
-fn innermost_node(nodes: &[CallNode], step: usize) -> Option<usize> {
-    nodes
-        .iter()
-        .enumerate()
-        // Code laid out in line has no steps of its own: they are its frame's.
-        .filter(|(_, node)| !node.inlined)
-        .filter(|(_, node)| node.frame.entry_step <= step && step <= node.end_step)
-        .max_by_key(|(_, node)| node.frame.depth)
-        .map(|(index, _)| index)
 }
 
 /// The frames at the step the revert started at, innermost first, as Foundry's
@@ -538,23 +453,11 @@ fn declared_at(contract: &ContractDebugInfo, function: &SourceFunction) -> Strin
         .unwrap_or_default()
 }
 
-/// A function's return values decoded from ABI-encoded data.
-fn decoded_returns(contract: &ContractDebugInfo, function: &SourceFunction, data: &str) -> String {
-    // The return data is ABI-encoded like calldata without a selector.
-    let encoded = format!("0x00000000{}", data.trim_start_matches("0x"));
-    function
-        .returns
+/// A call's return values, each `type name = value`.
+fn returned(values: &[CallValue]) -> String {
+    values
         .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let decoded = decode_calldata_word(&encoded, index, &value.ty);
-            let name = contract.return_name(function, value).unwrap_or_default();
-            labelled(
-                &value.ty,
-                name,
-                decoded.as_ref().map(|word| word.value.as_str()),
-            )
-        })
+        .map(|value| labelled(&value.ty, &value.name, value.value.as_deref()))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -580,6 +483,22 @@ fn arguments(arguments: &[FrameArgument]) -> Vec<DecodedCallParam> {
             ty: Some(argument.ty.clone()),
             value: argument.value.display.clone(),
             raw: false,
+        })
+        .collect()
+}
+
+/// The arguments an external call's calldata holds, leaving out a parameter the calldata
+/// is too short for.
+fn call_params(arguments: &[CallValue]) -> Vec<DecodedCallParam> {
+    arguments
+        .iter()
+        .filter_map(|argument| {
+            Some(DecodedCallParam {
+                name: argument.name.clone(),
+                ty: Some(argument.ty.clone()),
+                value: argument.value.clone()?,
+                raw: argument.status == DebugValueStatus::Raw,
+            })
         })
         .collect()
 }

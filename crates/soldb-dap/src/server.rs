@@ -1279,7 +1279,8 @@ impl LoadedSource {
                 .with_code_generator(Some(code_generator))
                 .with_storage_layout(program.storage_layout)
                 .with_transient_storage_layout(program.transient_storage_layout)
-                .with_errors(program.errors),
+                .with_errors(program.errors)
+                .with_events(program.events),
         })
     }
 }

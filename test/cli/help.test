@@ -100,6 +100,8 @@
 # COMMANDS: Reverse:
 # COMMANDS: Breakpoints:
 # COMMANDS: Inspection:
+# COMMANDS: calltree {{.*}}every call of the trace
+# COMMANDS: steps {{.*}}the call and the source location of every step
 # COMMANDS: Variables:
 # COMMANDS: Session:
 # COMMANDS: Aliases:

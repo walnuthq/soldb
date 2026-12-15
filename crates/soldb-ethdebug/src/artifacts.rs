@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 
 use soldb_core::{SoldbError, SoldbResult};
 
-use crate::errors::{load_error_abis, ErrorAbi};
-use crate::events::{abi_entries, parse_abi_json};
+use crate::errors::{error_abis, ErrorAbi};
+use crate::events::{abi_entries, event_abis, parse_abi_json, EventAbi};
 use crate::metadata::{read_compilation_source, EthdebugInfo};
 use crate::resources::Resources;
 use crate::source_map::{
@@ -60,9 +60,24 @@ pub struct DebugProgram {
     pub transient_storage_layout: Option<StorageLayout>,
     /// The errors its ABI declares, which revert data is decoded against.
     pub errors: Vec<ErrorAbi>,
+    /// The events its ABI declares, which logs are decoded against.
+    pub events: Vec<EventAbi>,
     /// Sources the artifact names that could not be read, so a frontend can say why its
     /// lines are missing instead of degrading to an opcode view without a word.
     pub missing_sources: Vec<String>,
+}
+
+/// The errors and the events the ABI that solc writes for `contract_name` in `root`
+/// declares. A missing ABI is not an error, as reverts and logs then show undecoded; an
+/// unreadable one is.
+fn load_abi_declarations(
+    root: &Path,
+    contract_name: &str,
+) -> SoldbResult<(Vec<ErrorAbi>, Vec<EventAbi>)> {
+    match load_abi(root, contract_name)? {
+        Some(abi) => Ok((error_abis(&abi)?, event_abis(&abi)?)),
+        None => Ok((Vec::new(), Vec::new())),
+    }
 }
 
 impl DebugProgram {
@@ -376,7 +391,7 @@ pub fn load_debug_program_with_sources(
             .map_err(|error| SoldbError::Message(format!("{}: {error}", program_path.display())))?;
         let storage_layout = load_storage_layout(root, &info.contract_name)?;
         let transient_storage_layout = load_transient_storage_layout(root, &info.contract_name)?;
-        let errors = load_error_abis(root, &info.contract_name)?;
+        let (errors, events) = load_abi_declarations(root, &info.contract_name)?;
         let mut program = DebugProgram {
             info,
             resources: metadata.resources,
@@ -386,6 +401,7 @@ pub fn load_debug_program_with_sources(
             storage_layout,
             transient_storage_layout,
             errors,
+            events,
             missing_sources: Vec::new(),
         };
         program.read_sources(root, source_roots);
@@ -405,7 +421,7 @@ pub fn load_debug_program_with_sources(
         Some(layout) => Some(layout),
         None => load_transient_storage_layout(root, &program.info.contract_name)?,
     };
-    let errors = load_error_abis(root, &program.info.contract_name)?;
+    let (errors, events) = load_abi_declarations(root, &program.info.contract_name)?;
     let mut program = DebugProgram {
         info: program.info,
         resources: program.resources,
@@ -415,6 +431,7 @@ pub fn load_debug_program_with_sources(
         storage_layout,
         transient_storage_layout,
         errors,
+        events,
         missing_sources: Vec::new(),
     };
     program.read_sources(root, source_roots);

@@ -183,6 +183,12 @@ that both would want belongs in `soldb-debugger`, not in a second copy.
   walk `frames` makes, with an external call's input and how it ended, and an internal
   function's return value where the stack heights around the call prove it;
   `revert_origin` follows a revert passed up unchanged to the call it started in.
+  `StepMap::decoded_call_tree` reads that tree all the way — what each call is, the
+  arguments and return values, how it ended, the logs it emitted — and
+  `StepMap::step_ranges` says which call and which source location every step is at. The
+  summary's `Call Stack:` block and the REPL's `calltree` and `steps` commands are those
+  values, worded or serialized; a frontend adds only the names an ABI gives errors and
+  events.
   The tree holds calls: external calls, functions a jump called, the function an
   external call's calldata selected, and modifiers, which run in line and are marked
   `[modifier]`. Code the compiler laid out in line is no call, whichever pipeline

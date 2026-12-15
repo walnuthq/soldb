@@ -1,0 +1,147 @@
+# `calltree` answers with every call of the run at once, whatever the current step: the
+# calls a summary's `Call Stack:` block shows, each with its number, what it is, what it
+# was passed, the steps it spans, and how it ended. One deposit makes a call that calls
+# on, an internal function with arguments, a `delegatecall` that emits an event, and a
+# call to an account without code. No node: the Vault's constructor creates the Oracle,
+# which creates the Feed, and the Accounting.
+# REQUIRES: soldb
+# RUN: %soldb compile %S/../examples/CallTree.sol -o %t.out --solc %{solc_path} > /dev/null 2>&1
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -x 'goto 40' -x calltree -x 'goto 40' --batch 2>&1 | FileCheck --strict-whitespace --check-prefix=TREE %s
+
+# The tree is the same from any step, and asking for it does not move. Each call is
+# indented under its caller, which `--strict-whitespace` pins.
+# TREE: (step 40/[[LAST:[0-9]+]],
+# TREE-NEXT: contract Vault {
+# TREE-NEXT: {{^}}#0 Vault::deposit(uint256 amount = 600, uint256 age = 1) [call] at {{.*}}CallTree.sol:53 (0x5fbdb2315678afecb367f032d93f642f64180aa3)  steps 0-[[LAST]]
+# TREE-NEXT: {{^}}  #1 deposit(uint256 amount = 600, uint256 age = 1) [internal] at {{.*}}CallTree.sol:53  steps
+# TREE-NEXT: {{^}}    #2 Oracle::price(uint256 age = 1) [staticcall] at {{.*}}CallTree.sol:22 (0xa16e02e87b7454126e5e10d957a927a7f5b5d2be)  steps
+# TREE-NEXT: {{^}}      #3 price(uint256 age = 1) [internal] at {{.*}}CallTree.sol:22  steps
+# TREE-NEXT: {{^}}        #4 Feed::latest(uint256 age = 1) [staticcall] at {{.*}}CallTree.sol:8 (0x8ff3801288a85ea261e4277d44e1131ea736f77b)  steps
+# TREE-NEXT: {{^}}          #5 latest(uint256 age = 1) [internal] at {{.*}}CallTree.sol:8  steps
+# TREE-NEXT: {{^}}            ← return (uint256 = 2)
+# TREE-NEXT: {{^}}          ← return (uint256 = 2)
+# TREE-NEXT: {{^}}        ← return (uint256 = 6)
+# TREE-NEXT: {{^}}      ← return (uint256 = 6)
+# TREE-NEXT: {{^}}    #6 _shares(uint256 amount = 600, uint256 price = 6) [internal] at {{.*}}CallTree.sol:64  steps
+# TREE-NEXT: {{^}}      ← return (uint256 = 100)
+# TREE-NEXT: {{^}}    #7 Accounting::book(uint256 shares = 100) [delegatecall] at {{.*}}CallTree.sol:34 (0xb7a5bd0345ef1cc5e66bf61bdec17d2461fbd968)  steps
+# TREE-NEXT: {{^}}      #8 book(uint256 shares = 100) [internal] at {{.*}}CallTree.sol:34  steps
+# TREE-NEXT: {{^}}        Accounting::Booked(who = 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266, shares = 100) [event]  step {{[0-9]+$}}
+# TREE-NEXT: {{^}}        ← return (uint256 = 100)
+# TREE-NEXT: {{^}}      ← return (uint256 = 100)
+# TREE-NEXT: {{^}}    #9 0x000000000000000000000000000000000000dead [call, no code]  step {{[0-9]+$}}
+# TREE-NEXT: {{^}}    ← return (uint256 shares = 100)
+# TREE-NEXT: {{^}}  ← return (uint256 shares = 100)
+# TREE-NEXT: (step 40/[[LAST]],
+
+# It is the tree the summary prints, which shows an external call and the function its
+# calldata selected on one line.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out 2>&1 | FileCheck --check-prefix=SUMMARY %s
+
+# SUMMARY: #0 Vault::runtime_dispatcher
+# SUMMARY-NEXT: #1 deposit(uint256 amount = 600, uint256 age = 1) at {{.*}}CallTree.sol:53
+# SUMMARY-NEXT:   #2 Oracle::price(uint256 age = 1) at {{.*}}CallTree.sol:22
+# SUMMARY-NEXT:     #3 Feed::latest(uint256 age = 1) at {{.*}}CallTree.sol:8
+# SUMMARY-NEXT:       ← return (uint256 = 2)
+# SUMMARY-NEXT:     ← return (uint256 = 6)
+# SUMMARY-NEXT:   #4 _shares(uint256 amount = 600, uint256 price = 6) [internal] at {{.*}}CallTree.sol:64
+# SUMMARY-NEXT:     ← return (uint256 = 100)
+# SUMMARY-NEXT:   #5 Accounting::book(uint256 shares = 100) at {{.*}}CallTree.sol:34
+# SUMMARY-NEXT:     Accounting::Booked(who = 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266, shares = 100) [event]
+# SUMMARY-NEXT:     ← return (uint256 = 100)
+# SUMMARY-NEXT:   #6 0x000000000000000000000000000000000000dead
+# SUMMARY-NEXT:   ← return (uint256 shares = 100)
+
+# As JSON it is one `call_tree` answer: every call with its index and its parent's.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -x calltree --batch --json > %t.json
+# RUN: jq -c 'select(.kind == "call_tree") | .calls[] | [.index, .parent, .call_type, .contract, .function, .selected]' %t.json | FileCheck --check-prefix=SHAPE %s
+
+# SHAPE: [0,null,"call","Vault","deposit",1]
+# SHAPE-NEXT: [1,0,"internal","Vault","deposit",null]
+# SHAPE-NEXT: [2,1,"staticcall","Oracle","price",3]
+# SHAPE-NEXT: [3,2,"internal","Oracle","price",null]
+# SHAPE-NEXT: [4,3,"staticcall","Feed","latest",5]
+# SHAPE-NEXT: [5,4,"internal","Feed","latest",null]
+# SHAPE-NEXT: [6,1,"internal","Vault","_shares",null]
+# SHAPE-NEXT: [7,1,"delegatecall","Accounting","book",8]
+# SHAPE-NEXT: [8,7,"internal","Accounting","book",null]
+# SHAPE-NEXT: [9,1,"call",null,null,null]
+
+# An external call carries its address, selector, value, and calldata, and its arguments
+# and return values are decoded from them against the function it selected.
+# RUN: jq -c 'select(.kind == "call_tree") | .calls[2] | {address, selector, input, arguments, returns, exit, declared}' %t.json | FileCheck --check-prefix=EXTERNAL %s
+
+# EXTERNAL: {"address":"0xa16e02e87b7454126e5e10d957a927a7f5b5d2be","selector":"0x26a49e37","input":"0x26a49e37{{0+}}1","arguments":[{"name":"age","ty":"uint256","value":"1","status":"decoded"}],"returns":[{"name":"","ty":"uint256","value":"6","status":"decoded"}],"exit":{"status":"returned","data":"0x{{0+}}6"},"declared":"{{.*}}CallTree.sol:22"}
+# The transaction itself carries a value; a `STATICCALL` has none of its own.
+# RUN: jq -c 'select(.kind == "call_tree") | [.calls[0].value, .calls[0].first_step, .calls[2].value, .calls[7].value]' %t.json | FileCheck --check-prefix=ROOT %s
+# ROOT: ["0x0",0,null,null]
+
+# An internal function has the arguments `backtrace` shows for its frame and what it
+# returned to its caller; it has no calldata.
+# RUN: jq -c 'select(.kind == "call_tree") | .calls[6] | {arguments, returns, exit, input, selector, declared}' %t.json | FileCheck --check-prefix=INTERNAL %s
+
+# INTERNAL: {"arguments":[{"name":"amount","ty":"uint256","value":"600","status":"decoded"},{"name":"price","ty":"uint256","value":"6","status":"decoded"}],"returns":[{"name":"","ty":"uint256","value":"100","status":"decoded"}],"exit":{"status":"returned"},"input":null,"selector":null,"declared":"{{.*}}CallTree.sol:64"}
+
+# A `delegatecall` runs Accounting's code in the Vault's storage, so the event it emits
+# is the Vault's, listed in the frame that emitted it and decoded against the ABI.
+# RUN: jq -c 'select(.kind == "call_tree") | .calls[8].events[] | {address, name, contract, signature, arguments, reverted, placed: (.step != null)}' %t.json | FileCheck --check-prefix=EVENT %s
+
+# EVENT: {"address":"0x5fbdb2315678afecb367f032d93f642f64180aa3","name":"Booked","contract":"Accounting","signature":"Booked(address,uint256)","arguments":[{"name":"who","ty":"address","value":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"},{"name":"shares","ty":"uint256","value":"100"}],"reverted":false,"placed":true}
+
+# A call to an account without code has one step, the call instruction, and no function.
+# RUN: jq -c 'select(.kind == "call_tree") | .calls[9] | {codeless, address, function, input, arguments, exit, one_step: (.first_step == .last_step)}' %t.json | FileCheck --check-prefix=CODELESS %s
+
+# CODELESS: {"codeless":true,"address":"0x000000000000000000000000000000000000dead","function":null,"input":"0x","arguments":[],"exit":{"status":"returned"},"one_step":true}
+# RUN: jq -c 'select(.kind == "call_tree") | {revert_origin, unplaced_events}' %t.json | FileCheck --check-prefix=CLEAN %s
+# CLEAN: {"revert_origin":null,"unplaced_events":null}
+
+# A revert two calls down is passed up unchanged: every call on the way says how it
+# ended, with the error decoded, and the tree says which call it started in.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 11 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -x calltree --batch 2>&1 | FileCheck --strict-whitespace --check-prefix=REVERT %s
+
+# REVERT: {{^}}#0 Vault::deposit(uint256 amount = 600, uint256 age = 11) [call]
+# REVERT-NEXT: {{^}}  #1 deposit(uint256 amount = 600, uint256 age = 11) [internal]
+# REVERT-NEXT: {{^}}    #2 Oracle::price(uint256 age = 11) [staticcall]
+# REVERT-NEXT: {{^}}      #3 price(uint256 age = 11) [internal]
+# REVERT-NEXT: {{^}}        #4 Feed::latest(uint256 age = 11) [staticcall]
+# REVERT-NEXT: {{^}}          #5 latest(uint256 age = 11) [internal]
+# REVERT-NEXT: {{^}}            ← revert started here at {{.*}}CallTree.sol:9
+# REVERT-NEXT: {{^}}          ← revert Stale(11)
+# REVERT-NEXT: {{^}}      ← revert Stale(11)
+# REVERT-NEXT: {{^}}  ← revert Stale(11)
+# REVERT-NOT: _shares
+# REVERT-NOT: book
+
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 11 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -x calltree --batch --json | jq -c 'select(.kind == "call_tree") | {origin: (.revert_origin | {call, location, in_call: (.step != null)}), exits: [.calls[] | .exit | if . == null then "none" else "\(.status): \(.decoded)" end], last: [.calls[4].last_step == .revert_origin.step, .calls[5].last_step == .revert_origin.step]}' | FileCheck --check-prefix=REVERT-JSON %s
+
+# The functions that did not return to their callers have no end of their own: they
+# ended with the calls they ran in.
+# REVERT-JSON: {"origin":{"call":5,"location":"{{.*}}CallTree.sol:9","in_call":true},"exits":["reverted: Stale(11)","none","reverted: Stale(11)","none","reverted: Stale(11)","none"],"last":[true,true]}
+
+# Without debug info for a contract, its calls are named by address and selector, their
+# arguments are not known, and the revert is the data as it was recorded. The calls of
+# the contract that has debug info read as before.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 11 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out -x calltree --batch 2>&1 | FileCheck --strict-whitespace --check-prefix=PARTIAL %s
+
+# PARTIAL: {{^}}#0 Vault::deposit(uint256 amount = 600, uint256 age = 11) [call]
+# PARTIAL-NEXT: {{^}}  #1 deposit(uint256 amount = 600, uint256 age = 11) [internal]
+# PARTIAL-NEXT: {{^}}    #2 0xa16e02e87b7454126e5e10d957a927a7f5b5d2be::0x26a49e37 [staticcall]  steps
+# PARTIAL-NEXT: {{^}}      #3 0x8ff3801288a85ea261e4277d44e1131ea736f77b::0x0007f4a0 [staticcall]  steps
+# PARTIAL-NEXT: {{^}}        ← revert started here{{$}}
+# PARTIAL-NEXT: {{^}}        ← revert 0xc231471f{{0+}}b
+# PARTIAL-NEXT: {{^}}      ← revert 0xc231471f{{0+}}b
+# PARTIAL-NEXT: {{^}}  ← revert 0xc231471f{{0+}}b
+
+# With no debug info at all, every call is an address and a selector.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 -x calltree --batch --json | jq -c 'select(.kind == "call_tree") | .calls[] | [.index, .parent, .call_type, .address, .selector, .contract, .function, (.arguments | length)]' | FileCheck --check-prefix=BARE %s
+
+# BARE: [0,null,"call","0x5fbdb2315678afecb367f032d93f642f64180aa3","0xe2bbb158",null,null,0]
+# BARE-NEXT: [1,0,"staticcall","0xa16e02e87b7454126e5e10d957a927a7f5b5d2be","0x26a49e37",null,null,0]
+# BARE-NEXT: [2,1,"staticcall","0x8ff3801288a85ea261e4277d44e1131ea736f77b","0x0007f4a0",null,null,0]
+# BARE-NEXT: [3,0,"delegatecall","0xb7a5bd0345ef1cc5e66bf61bdec17d2461fbd968","0x1116fd04",null,null,0]
+# BARE-NEXT: [4,0,"call","0x000000000000000000000000000000000000dead",null,null,null,0]
+# The event is still placed in the call that emitted it, undecoded.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 -x calltree --batch 2>&1 | FileCheck --strict-whitespace --check-prefix=BARE-TEXT %s
+# BARE-TEXT: {{^}}  #3 0xb7a5bd0345ef1cc5e66bf61bdec17d2461fbd968::0x1116fd04 [delegatecall]  steps
+# BARE-TEXT-NEXT: {{^}}    0x{{[0-9a-f]+}}(data = 0x{{0+}}64) [event]  step
+# BARE-TEXT-NEXT: {{^}}    ← return 0x{{0+}}64

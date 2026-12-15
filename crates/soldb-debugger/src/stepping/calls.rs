@@ -367,7 +367,7 @@ impl StepMap {
 
     /// Whether `function` is a modifier: it runs in line around the function that names
     /// it, so no jump calls it, and it is still a frame of its own in the source.
-    fn is_modifier(&self, function: Option<FunctionId>) -> bool {
+    pub(super) fn is_modifier(&self, function: Option<FunctionId>) -> bool {
         function
             .and_then(|id| self.contracts.get(id.contract)?.functions.get(id.function))
             .is_some_and(|function| function.placeholder.is_some())
@@ -643,16 +643,19 @@ fn prefixed(data: &str) -> String {
     format!("0x{}", data.trim_start_matches("0x"))
 }
 
+/// Small traces with a known call structure, for the tests of this module and of the
+/// decoded tree built on it.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use soldb_core::{Bytes, StepSnapshot, TraceStep, TransactionTrace};
     use soldb_ethdebug::{function_selector, source_range, EthdebugInfo, Instruction};
 
-    use super::CallExit;
-    use crate::{CodeGenerator, ContractDebugInfo, StepMap};
+    use crate::{ContractDebugInfo, StepMap};
+
+    pub(crate) const FAILURE: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
 
     const SOURCE: &str = "\
 contract C {
@@ -665,11 +668,11 @@ contract C {
     }
 }
 ";
-    const ROOT: &str = "0xaaaa000000000000000000000000000000000001";
-    const CALLEE: &str = "0xbbbb000000000000000000000000000000000002";
+    pub(crate) const ROOT: &str = "0xaaaa000000000000000000000000000000000001";
+    pub(crate) const CALLEE: &str = "0xbbbb000000000000000000000000000000000002";
 
     /// The span of `needle`, or of the whole function it begins when it is a declaration.
-    fn span(needle: &str) -> (u64, u64) {
+    pub(crate) fn span(needle: &str) -> (u64, u64) {
         let start = SOURCE.find(needle).expect(needle);
         let end = if needle.starts_with("function") {
             start + SOURCE[start..].find("\n    }").expect("function end") + 6
@@ -679,7 +682,7 @@ contract C {
         (start as u64, (end - start) as u64)
     }
 
-    fn contract(address: &str) -> ContractDebugInfo {
+    pub(crate) fn contract(address: &str) -> ContractDebugInfo {
         let whole = (0, SOURCE.len() as u64);
         let at = |pc: u64, (offset, length): (u64, u64)| {
             Instruction::new(
@@ -718,7 +721,7 @@ contract C {
         )
     }
 
-    fn step(pc: u64, depth: u64, op: &str, stack: &[&str]) -> TraceStep {
+    pub(crate) fn step(pc: u64, depth: u64, op: &str, stack: &[&str]) -> TraceStep {
         TraceStep::new(
             pc,
             Arc::from(op),
@@ -735,12 +738,12 @@ contract C {
         )
     }
 
-    fn with_memory(mut step: TraceStep, memory: &[u8]) -> TraceStep {
+    pub(crate) fn with_memory(mut step: TraceStep, memory: &[u8]) -> TraceStep {
         step.snapshot.memory = Some(Bytes::copy_from_slice(memory));
         step
     }
 
-    fn run_calldata(argument: u8) -> Vec<u8> {
+    pub(crate) fn run_calldata(argument: u8) -> Vec<u8> {
         let mut data = function_selector("run(uint256)")
             .expect("selector")
             .to_vec();
@@ -749,14 +752,17 @@ contract C {
         data
     }
 
-    fn hex(bytes: &[u8]) -> String {
+    pub(crate) fn hex(bytes: &[u8]) -> String {
         format!("0x{}", soldb_core::encode_hex(bytes))
     }
 
     /// `run(100)` calls `fee(100)`, which returns 1, then calls `run(7)` on the callee,
     /// which halts with `callee_halt`; the root then halts with `root_halt`. A `None`
     /// callee halt makes the callee an account without code that returns `0x2a`.
-    fn pay_trace(callee_halt: Option<(&str, &[u8])>, root_halt: (&str, &[u8])) -> TransactionTrace {
+    pub(crate) fn pay_trace(
+        callee_halt: Option<(&str, &[u8])>,
+        root_halt: (&str, &[u8]),
+    ) -> TransactionTrace {
         let address_word = format!("0x{}", CALLEE.trim_start_matches("0x"));
         let mut steps = vec![
             step(0, 1, "PUSH1", &[]),
@@ -835,11 +841,11 @@ contract C {
         }
     }
 
-    fn map(trace: &TransactionTrace) -> StepMap {
+    pub(crate) fn map(trace: &TransactionTrace) -> StepMap {
         StepMap::new(trace, vec![contract(ROOT), contract(CALLEE)])
     }
 
-    const GUARDED: &str = "\
+    pub(crate) const GUARDED: &str = "\
 contract G {
     uint256 count;
     modifier guard() {
@@ -855,7 +861,7 @@ contract G {
 
     /// `run` with its modifier laid out in line around its body: the entry point at 10,
     /// the modifier's check at 11, the body at 12, and the modifier's tail at 13.
-    fn guarded_contract() -> ContractDebugInfo {
+    pub(crate) fn guarded_contract() -> ContractDebugInfo {
         let at = |pc: u64, needle: &str| {
             let start = GUARDED.find(needle).expect(needle);
             let length = if needle.starts_with("function") {
@@ -893,7 +899,7 @@ contract G {
     }
 
     /// The root frame of `guarded_contract` running `pcs`, called with `input`.
-    fn guarded_trace(pcs: &[u64], input: &[u8]) -> TransactionTrace {
+    pub(crate) fn guarded_trace(pcs: &[u64], input: &[u8]) -> TransactionTrace {
         let steps = pcs
             .iter()
             .map(|pc| {
@@ -919,6 +925,19 @@ contract G {
             steps: steps.into(),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use soldb_core::TransactionTrace;
+    use soldb_ethdebug::function_selector;
+
+    use super::fixtures::{
+        contract, guarded_contract, guarded_trace, hex, map, pay_trace, run_calldata, step, CALLEE,
+        FAILURE, ROOT,
+    };
+    use super::CallExit;
+    use crate::{CodeGenerator, ContractDebugInfo, StepMap};
 
     /// The name of the function the first frame under the root ran, and of the one its
     /// last step is in.
@@ -1040,8 +1059,6 @@ contract G {
             [(None, None, 0, 2, false), run(0, 1, 2)]
         );
     }
-
-    const FAILURE: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
 
     #[test]
     fn a_function_that_returned_is_a_sibling_of_the_calls_after_it() {
