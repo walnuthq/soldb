@@ -25,6 +25,7 @@ use crate::decode::ValueReader;
 use crate::plugins::languages::{language, program_language, source_languages};
 use crate::stepping::calldata_for_step;
 
+mod calldata;
 pub mod condition;
 pub mod debug_diff;
 mod decode;
@@ -36,6 +37,7 @@ pub mod state;
 pub mod stepping;
 mod types;
 
+pub use calldata::{decode_calldata_word, decode_return_word, DecodedWord};
 pub use condition::{Condition, ConditionContext, Evaluation};
 pub use debug_diff::{
     capture_debug_trace, compare_debug_traces, DebugCheckpoint, DebugDiffMode, DebugDiffReport,
@@ -48,17 +50,18 @@ pub use format::{
 };
 pub use roots::{check_root_calls, root_calls, RootCall, RootRecord};
 pub use soldb_ethdebug::{
-    error_abis, CodeGenerator, ErrorAbi, ErrorRegistry, Scalar, ScalarKind, StorageLayout,
-    ValueShape,
+    error_abis, event_abis, CodeGenerator, DecodedEvent, ErrorAbi, ErrorRegistry, EventAbi,
+    EventEmitter, EventRegistry, Scalar, ScalarKind, StorageLayout, ValueShape,
 };
 pub use state::{
     short_hex, state_value, state_variables, CachedChain, ChainRead, ChainStorage, StateSource,
     StateVariable, StorageTape, StorageWords,
 };
 pub use stepping::{
-    address_from_word, call_target, normalize_address, source_path_matches, CallExit, CallNode,
-    ContractDebugInfo, Frame, FunctionId, InferredVariable, JumpMarker, LineKey, LocalsStatus,
-    PlacedLog, ResolvedFunction, ResolvedLine, SourceCache, SourceListing, StepLocation, StepMap,
+    address_from_word, call_target, innermost_call, normalize_address, source_path_matches,
+    CallDetails, CallExit, CallKind, CallNode, CallTree, CallValue, ContractDebugInfo, Frame,
+    FunctionId, InferredVariable, JumpMarker, LineKey, LocalsStatus, PlacedLog, ResolvedFunction,
+    ResolvedLine, SourceCache, SourceListing, StepLocation, StepMap, StepRange, StepRanges,
     VariableKind, INFERRED_LOCALS_NOTE, INFERRED_LOCALS_WARNING,
 };
 pub use types::{SourceTypes, StructMember};

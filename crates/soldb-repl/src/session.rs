@@ -8,16 +8,19 @@
 
 use soldb_core::encode_hex;
 use soldb_debugger::{
-    state_value, state_variables, ChainStorage, DebugValue, DebugValueStatus, DebugVariable,
-    FormatterAnswer, FormatterCommand, Formatters, Rendered, StateSource, StateVariable,
-    StorageWords, ValueFormat, ValueFormatter, INFERRED_LOCALS_WARNING,
+    state_value, state_variables, CallExit, CallKind, CallValue, ChainStorage, DebugValue,
+    DebugValueStatus, DebugVariable, EventEmitter, FormatterAnswer, FormatterCommand, Formatters,
+    PlacedLog, Rendered, StateSource, StateVariable, StorageWords, ValueFormat, ValueFormatter,
+    INFERRED_LOCALS_WARNING,
 };
 
 use crate::command::{command_spec, CommandGroup, COMMANDS};
 use crate::response::{
-    ArgumentInfo, BreakpointEvent, BreakpointInfo, FormatterEvent, FormatterInfo, FrameInfo, Level,
-    ListedLine, LoadedContract, MemoryInfo, MemoryWord, Output, ResourceInfo, SlotInfo, StateInfo,
-    Stop, StopLocation, StopReason, ValueStatus, VariableInfo,
+    ArgumentInfo, BreakpointEvent, BreakpointInfo, CallInfo, CallType, CallValueInfo,
+    EventArgumentInfo, EventInfo, ExitInfo, FormatterEvent, FormatterInfo, FrameInfo, Level,
+    ListedLine, LoadedContract, MemoryInfo, MemoryWord, Output, ResourceInfo, RevertOrigin,
+    SlotInfo, StateInfo, StepPosition, StepRangeInfo, Stop, StopLocation, StopReason, ValueStatus,
+    VariableInfo,
 };
 use crate::{
     BreakpointKind, DebuggerCommand, DebuggerInfoCommand, DebuggerState, DisplayMode, StepOutcome,
@@ -168,6 +171,8 @@ impl Session {
                 note: Some("type `help type` for the syntax".to_owned()),
             }],
             DebuggerCommand::Backtrace => vec![self.backtrace()],
+            DebuggerCommand::CallTree => vec![self.call_tree()],
+            DebuggerCommand::Steps => vec![self.steps()],
             DebuggerCommand::List => vec![self.listing(LISTING_RADIUS)],
             DebuggerCommand::Memory { offset, length } => vec![self.memory(offset, length)],
             DebuggerCommand::Calldata => vec![self.calldata()],
@@ -385,6 +390,179 @@ impl Session {
             warning,
             note,
             frames,
+        }
+    }
+
+    /// Every call of the trace in the order entered, whatever the current step.
+    ///
+    /// The calls, their arguments, and their results are the ones a summary's
+    /// `Call Stack:` block words, from the same reading of the trace; the frames are the
+    /// ones `backtrace` shows at any step inside them. Values are shown as that block
+    /// shows them, before any `type format` of the session.
+    #[must_use]
+    pub fn call_tree(&self) -> Output {
+        let (Some(trace), Some(map)) = (self.state.trace(), self.state.step_map()) else {
+            return message(Level::Warning, "No trace loaded.");
+        };
+        let tree = map.decoded_call_tree(trace);
+        let event = |index: &usize| self.event_info(&tree.logs[*index]);
+        let calls = tree
+            .nodes
+            .iter()
+            .zip(&tree.calls)
+            .enumerate()
+            .map(|(index, (node, call))| {
+                let external = call.kind.external();
+                // An external call is named by the function its calldata selected; a
+                // frame by the one it ran.
+                let declared = if external {
+                    call.selected
+                        .and_then(|selected| tree.source_function(map, selected))
+                } else {
+                    tree.source_function(map, index)
+                };
+                let selector = call
+                    .input
+                    .as_deref()
+                    .and_then(|input| input.trim_start_matches("0x").get(..8))
+                    .filter(|selector| selector.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .map(|selector| format!("0x{}", selector.to_ascii_lowercase()));
+                CallInfo {
+                    index,
+                    parent: node.parent,
+                    first_step: node.frame.entry_step,
+                    last_step: node.end_step,
+                    call_type: call_type(call.kind),
+                    codeless: node.codeless,
+                    kind: node.frame.kind.clone(),
+                    address: node.frame.address.clone(),
+                    contract: node.frame.contract_name.clone(),
+                    function: declared
+                        .map(|(_, function)| function.name.clone())
+                        .or_else(|| {
+                            (!external)
+                                .then(|| node.frame.function_name.clone())
+                                .flatten()
+                        }),
+                    declared: declared.and_then(|(contract, function)| {
+                        let path = contract.source_path(function.source_id)?;
+                        Some(format!("{path}:{}", function.declaration_line))
+                    }),
+                    selector,
+                    selected: call.selected,
+                    value: call.value.clone(),
+                    input: call.input.clone(),
+                    arguments: call.arguments.iter().map(call_value).collect(),
+                    returns: call.returns.iter().map(call_value).collect(),
+                    exit: call.exit.as_ref().map(|exit| match exit {
+                        CallExit::Returned(data) => ExitInfo::Returned { data: data.clone() },
+                        CallExit::Reverted(data) => ExitInfo::Reverted {
+                            decoded: data
+                                .as_deref()
+                                .and_then(|data| self.state.decode_error(data)),
+                            data: data.clone(),
+                        },
+                        CallExit::Failed(error) => ExitInfo::Failed {
+                            error: error.clone(),
+                        },
+                        CallExit::Unfinished => ExitInfo::Unfinished,
+                    }),
+                    events: call.logs.iter().map(event).collect(),
+                }
+            })
+            .collect();
+        Output::CallTree {
+            calls,
+            unplaced_events: tree.unplaced_logs.iter().map(event).collect(),
+            revert_origin: tree.revert_origin.map(|step| RevertOrigin {
+                step,
+                call: tree.revert_call,
+                location: map
+                    .location(step)
+                    .map(|location| format!("{}:{}", location.path, location.line)),
+            }),
+        }
+    }
+
+    /// A log as `calltree` lists it, decoded when a loaded contract declares its event.
+    fn event_info(&self, placed: &PlacedLog) -> EventInfo {
+        let log = &placed.log;
+        let emitter = self
+            .state
+            .step_map()
+            .map_or(EventEmitter::Address(&log.address), |map| {
+                map.log_emitter(placed)
+            });
+        let decoded = self.state.decode_event(emitter, &log.topics, &log.data);
+        let (name, contract, signature, arguments) = match decoded {
+            Some(decoded) => (
+                Some(decoded.event),
+                decoded.contract_name,
+                Some(decoded.signature),
+                decoded
+                    .args
+                    .into_iter()
+                    .map(|argument| EventArgumentInfo {
+                        name: argument.name,
+                        ty: argument.ty,
+                        value: match argument.value {
+                            serde_json::Value::String(text) => text,
+                            other => other.to_string(),
+                        },
+                    })
+                    .collect(),
+            ),
+            None => (None, None, None, Vec::new()),
+        };
+        EventInfo {
+            index: log.index,
+            step: placed.step,
+            address: log.address.clone(),
+            topics: log.topics.clone(),
+            data: log.data.clone(),
+            reverted: placed.reverted,
+            name,
+            contract,
+            signature,
+            arguments,
+        }
+    }
+
+    /// The call and the source location of every step, in runs of consecutive steps that
+    /// share both, whatever the current step.
+    ///
+    /// A range's call is the index `calltree` gives it, and its location is the one a
+    /// stop at any of its steps reports.
+    #[must_use]
+    pub fn steps(&self) -> Output {
+        let (Some(trace), Some(map)) = (self.state.trace(), self.state.step_map()) else {
+            return message(Level::Warning, "No trace loaded.");
+        };
+        let ranges = map.step_ranges(&map.call_tree(trace));
+        Output::Steps {
+            steps: map.step_count(),
+            locations: ranges
+                .locations
+                .into_iter()
+                .map(|location| StepPosition {
+                    path: location.path,
+                    line: location.line,
+                    function: location.function_name,
+                    generated: location.generated,
+                    offset: location.offset,
+                    length: location.length,
+                })
+                .collect(),
+            ranges: ranges
+                .ranges
+                .into_iter()
+                .map(|range| StepRangeInfo {
+                    first: range.first,
+                    last: range.last,
+                    call: range.call,
+                    location: range.location,
+                })
+                .collect(),
         }
     }
 
@@ -886,6 +1064,32 @@ fn status(status: DebugValueStatus) -> ValueStatus {
     }
 }
 
+fn call_type(kind: CallKind) -> CallType {
+    match kind {
+        CallKind::Call => CallType::Call,
+        CallKind::StaticCall => CallType::StaticCall,
+        CallKind::DelegateCall => CallType::DelegateCall,
+        CallKind::CallCode => CallType::CallCode,
+        CallKind::Create => CallType::Create,
+        CallKind::Create2 => CallType::Create2,
+        CallKind::Internal => CallType::Internal,
+        CallKind::Modifier => CallType::Modifier,
+        CallKind::Inlined => CallType::Inlined,
+    }
+}
+
+fn call_value(value: &CallValue) -> CallValueInfo {
+    CallValueInfo {
+        name: value.name.clone(),
+        ty: value.ty.clone(),
+        // A value that could not be read is said by its status, not by a placeholder.
+        value: (value.status != DebugValueStatus::Unavailable)
+            .then(|| value.value.clone())
+            .flatten(),
+        status: status(value.status),
+    }
+}
+
 /// A local, parameter, or return value with the stack slot it was read from, or without
 /// one when it could not be read.
 fn local_info(variable: &DebugVariable, shown: &Shown<'_>) -> VariableInfo {
@@ -964,4 +1168,497 @@ pub fn breakpoint_lines(state: &DebuggerState) -> Vec<(String, u64)> {
             _ => Vec::new(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use soldb_core::{Bytes, StepSnapshot, TraceStep, TransactionTrace};
+    use soldb_debugger::{error_abis, event_abis, ContractDebugInfo};
+    use soldb_ethdebug::{
+        encode_function_call, event_topic, source_range, EthdebugInfo, Instruction,
+    };
+
+    use super::Session;
+    use crate::response::{Level, Output, StopReason};
+    use crate::{DebuggerCommand, DebuggerState, Renderer};
+
+    const SOURCE: &str = "\
+contract C {
+    function run(uint256 a) public returns (uint256) {
+        uint256 f = fee(a);
+        return f;
+    }
+    function fee(uint256 a) internal pure returns (uint256 f) {
+        f = a / 100;
+    }
+}
+";
+    const ROOT: &str = "0xaaaa000000000000000000000000000000000001";
+    const CALLEE: &str = "0xbbbb000000000000000000000000000000000002";
+    const ABI: &str = r#"[{"type":"event","name":"Paid","inputs":[]},
+        {"type":"error","name":"Short","inputs":[{"name":"by","type":"uint256"}]}]"#;
+
+    /// The span of `needle`, or of the whole function it begins when it is a declaration.
+    fn span(needle: &str) -> (u64, u64) {
+        let start = SOURCE.find(needle).expect(needle);
+        let end = if needle.starts_with("function") {
+            start + SOURCE[start..].find("\n    }").expect("function end") + 6
+        } else {
+            start + needle.len()
+        };
+        (start as u64, (end - start) as u64)
+    }
+
+    fn contract(address: &str) -> ContractDebugInfo {
+        let whole = (0, SOURCE.len() as u64);
+        let at = |pc: u64, (offset, length): (u64, u64)| {
+            Instruction::new(
+                pc,
+                "JUMPDEST",
+                Some(json!({"code": source_range(0, offset, length)})),
+            )
+        };
+        let call_fee = span("uint256 f = fee(a);");
+        let info = EthdebugInfo {
+            compilation: serde_json::Value::Null,
+            contract_name: "C".to_owned(),
+            environment: "runtime".to_owned(),
+            instructions: vec![
+                at(0, whole),
+                at(1, whole),
+                at(10, span("function run")),
+                at(11, call_fee),
+                at(12, call_fee),
+                at(13, call_fee),
+                at(14, span("return f;")),
+                at(15, span("return f;")),
+                at(20, span("function fee")),
+                at(21, span("f = a / 100;")),
+                at(22, span("f = a / 100;")),
+            ],
+            sources: BTreeMap::from([(0, "C.sol".to_owned())]),
+            variable_locations: BTreeMap::new(),
+        };
+        let abi = serde_json::from_str(ABI).expect("abi");
+        ContractDebugInfo::new(
+            Some(address),
+            "C",
+            info,
+            BTreeMap::from([(0, SOURCE.to_owned())]),
+        )
+        .with_errors(error_abis(&abi).expect("errors"))
+        .with_events(event_abis(&abi).expect("events"))
+    }
+
+    fn step(pc: u64, depth: u64, op: &str, stack: &[&str], memory: &[u8]) -> TraceStep {
+        TraceStep::new(
+            pc,
+            Arc::from(op),
+            0,
+            0,
+            depth,
+            None,
+            StepSnapshot::new(
+                stack.iter().map(|word| Arc::from(*word)).collect(),
+                Some(Bytes::copy_from_slice(memory)),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ),
+        )
+    }
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        hex.trim_start_matches("0x")
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex")
+            })
+            .collect()
+    }
+
+    /// The revert data of `Short(3)`.
+    fn short() -> String {
+        encode_function_call("Short(uint256)", &["3".to_owned()]).expect("error")
+    }
+
+    fn calldata(argument: &str) -> String {
+        encode_function_call("run(uint256)", &[argument.to_owned()]).expect("calldata")
+    }
+
+    /// `run(100)` calls `fee(100)`, which returns 1, emits `Paid`, then calls `run(7)` on
+    /// the callee, which reverts with `Short(3)`; the root passes the revert up.
+    fn trace() -> TransactionTrace {
+        let events = event_abis(&serde_json::from_str(ABI).expect("abi")).expect("events");
+        let topic = event_topic(&events[0]);
+        let reason = bytes(&short());
+        let size = format!("{:#x}", reason.len());
+        let address = format!("0x{}", CALLEE.trim_start_matches("0x"));
+        let steps = vec![
+            step(0, 1, "PUSH1", &[], &[]),
+            step(1, 1, "JUMP", &["0xa"], &[]),
+            step(10, 1, "JUMPDEST", &["0x64"], &[]),
+            step(11, 1, "PUSH1", &["0x64"], &[]),
+            // Into `fee`: the return address, the argument, then the target.
+            step(12, 1, "JUMP", &["0x64", "0xd", "0x64", "0x14"], &[]),
+            step(20, 1, "JUMPDEST", &["0x64", "0xd", "0x64"], &[]),
+            step(21, 1, "DIV", &["0x64", "0xd", "0x64"], &[]),
+            step(22, 1, "JUMP", &["0x64", "0x1", "0xd"], &[]),
+            step(13, 1, "JUMPDEST", &["0x64", "0x1"], &[]),
+            // The topic, the size, and the offset on top.
+            step(14, 1, "LOG1", &["0x64", "0x1", &topic, "0x0", "0x0"], &[]),
+            step(
+                14,
+                1,
+                "CALL",
+                &[
+                    "0x64", "0x1", "0x0", "0x0", "0x24", "0x0", "0x5", &address, "0xffff",
+                ],
+                &bytes(&calldata("7")),
+            ),
+            step(0, 2, "PUSH1", &[], &[]),
+            step(1, 2, "JUMP", &["0xa"], &[]),
+            step(10, 2, "JUMPDEST", &["0x7"], &[]),
+            step(14, 2, "REVERT", &[&size, "0x0"], &reason),
+            step(15, 1, "POP", &["0x64", "0x1", "0x0"], &[]),
+            step(15, 1, "REVERT", &[&size, "0x0"], &reason),
+        ];
+        TransactionTrace {
+            tx_hash: None,
+            from_addr: "0x1".to_owned(),
+            to_addr: Some(ROOT.to_owned()),
+            value: "0x0".to_owned(),
+            input_data: calldata("100"),
+            gas_used: 0,
+            output: format!("0x{}", soldb_core::encode_hex(&reason)),
+            success: false,
+            error: None,
+            debug_trace_available: true,
+            contract_address: None,
+            backend: None,
+            capabilities: Default::default(),
+            artifacts: Default::default(),
+            steps: steps.into(),
+        }
+    }
+
+    fn session(contracts: Vec<ContractDebugInfo>) -> Session {
+        let mut state = DebuggerState::new();
+        state
+            .load_trace_with_debug_info(trace(), contracts)
+            .expect("one top-level call");
+        Session::new(state)
+    }
+
+    fn answer(session: &mut Session, line: &str) -> Output {
+        let mut outputs = session.execute(DebuggerCommand::parse(line));
+        assert_eq!(outputs.len(), 1, "{line}");
+        outputs.remove(0)
+    }
+
+    #[test]
+    fn calltree_lists_every_call_with_what_it_was_passed_and_how_it_ended() {
+        let mut session = session(vec![contract(ROOT), contract(CALLEE)]);
+        let document = serde_json::to_value(answer(&mut session, "calltree")).expect("json");
+        assert_eq!(document["kind"], "call_tree");
+        let calls = document["calls"].as_array().expect("calls");
+        let shape = calls
+            .iter()
+            .map(|call| {
+                (
+                    call["call_type"].as_str().expect("type"),
+                    call["function"].as_str().expect("function"),
+                    call["parent"].as_u64(),
+                    call["first_step"].as_u64().expect("first"),
+                    call["last_step"].as_u64().expect("last"),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            [
+                ("call", "run", None, 0, 16),
+                ("internal", "run", Some(0), 2, 16),
+                ("internal", "fee", Some(1), 5, 7),
+                ("call", "run", Some(1), 11, 14),
+                ("internal", "run", Some(3), 13, 14),
+            ]
+        );
+        let reason = json!({"status": "reverted", "data": short(), "decoded": "Short(3)"});
+        // An internal function: the arguments `backtrace` shows, and what it returned.
+        assert_eq!(
+            calls[2],
+            json!({
+                "index": 2, "parent": 1, "first_step": 5, "last_step": 7,
+                "call_type": "internal", "address": ROOT, "contract": "C",
+                "function": "fee", "declared": "C.sol:6",
+                "arguments": [{"name": "a", "ty": "uint256", "value": "100", "status": "decoded"}],
+                "returns": [{"name": "f", "ty": "uint256", "value": "1", "status": "decoded"}],
+                "exit": {"status": "returned"},
+            })
+        );
+        // An external call: the function its calldata selected, its value, and its end.
+        assert_eq!(
+            calls[3],
+            json!({
+                "index": 3, "parent": 1, "first_step": 11, "last_step": 14,
+                "call_type": "call", "address": CALLEE, "contract": "C",
+                "function": "run", "declared": "C.sol:2",
+                "selector": &calldata("7")[..10], "selected": 4, "value": "0x5",
+                "input": calldata("7"),
+                "arguments": [{"name": "a", "ty": "uint256", "value": "7", "status": "decoded"}],
+                "exit": reason,
+            })
+        );
+        assert_eq!(calls[0]["exit"], reason);
+        assert_eq!(calls[0]["value"], "0x0");
+        // A function that did not return to its caller has no end of its own.
+        assert_eq!(calls[4].get("exit"), None);
+        // The event is in the frame that emitted it, decoded, and undone by the revert.
+        let event = &calls[1]["events"][0];
+        assert_eq!(
+            (
+                &event["name"],
+                &event["contract"],
+                &event["step"],
+                &event["reverted"]
+            ),
+            (&json!("Paid"), &json!("C"), &json!(9), &json!(true))
+        );
+        assert_eq!(event["address"], ROOT);
+        assert_eq!(event["signature"], "Paid()");
+        assert_eq!(calls[0].get("events"), None);
+        assert_eq!(document.get("unplaced_events"), None);
+        assert_eq!(
+            document["revert_origin"],
+            json!({"step": 14, "call": 4, "location": "C.sol:4"})
+        );
+    }
+
+    #[test]
+    fn calltree_reads_as_a_tree_on_a_terminal() {
+        let mut session = session(vec![contract(ROOT), contract(CALLEE)]);
+        let lines = Renderer::new(false).lines(&answer(&mut session, "calls"));
+        assert_eq!(
+            lines,
+            [
+                format!("#0 C::run(uint256 a = 100) [call] at C.sol:2 ({ROOT})  steps 0-16"),
+                "  #1 run(uint256 a = 100) [internal] at C.sol:2  steps 2-16".to_owned(),
+                "    #2 fee(uint256 a = 100) [internal] at C.sol:6  steps 5-7".to_owned(),
+                "      ← return (uint256 f = 1)".to_owned(),
+                "    C::Paid() [event]  step 9 (reverted)".to_owned(),
+                format!(
+                    "    #3 C::run(uint256 a = 7) [call] at C.sol:2 ({CALLEE}) value 0x5  steps 11-14"
+                ),
+                "      #4 run(uint256 a = 7) [internal] at C.sol:2  steps 13-14".to_owned(),
+                "        ← revert started here at C.sol:4".to_owned(),
+                "      ← revert Short(3)".to_owned(),
+                "  ← revert Short(3)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn calltree_without_debug_info_names_calls_by_address_and_selector() {
+        let mut session = session(Vec::new());
+        let output = answer(&mut session, "calltree");
+        let document = serde_json::to_value(&output).expect("json");
+        let calls = document["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2);
+        for (call, (address, argument)) in calls.iter().zip([(ROOT, "100"), (CALLEE, "7")]) {
+            assert_eq!(call["address"], address);
+            assert_eq!(call["selector"], calldata(argument)[..10]);
+            assert_eq!(call["input"], calldata(argument));
+            assert_eq!(call["arguments"], json!([]));
+            for unknown in ["contract", "function", "declared", "selected", "returns"] {
+                assert_eq!(call.get(unknown), None, "{unknown}");
+            }
+        }
+        // The revert is raw data: no loaded contract declares the error.
+        assert_eq!(calls[1]["exit"]["status"], "reverted");
+        assert_eq!(calls[1]["exit"].get("decoded"), None);
+        // The event is still placed, with its topic for a name.
+        assert_eq!(calls[0]["events"][0].get("name"), None);
+        let selector = &calldata("7")[..10];
+        let lines = Renderer::new(false).lines(&output);
+        assert_eq!(
+            lines[0],
+            format!("#0 {ROOT}::{} [call]  steps 0-16", &calldata("100")[..10])
+        );
+        assert!(
+            lines[1].ends_with("(data = 0x) [event]  step 9 (reverted)"),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            format!("  #1 {CALLEE}::{selector} [call] value 0x5  steps 11-14")
+        );
+        assert_eq!(
+            lines[3..],
+            [
+                "    ← revert started here".to_owned(),
+                format!("    ← revert {}", short()),
+                format!("  ← revert {}", short()),
+            ]
+        );
+        // Every step is in one of the two calls, and none has a location.
+        let steps = serde_json::to_value(answer(&mut session, "steps")).expect("json");
+        assert_eq!(
+            steps,
+            json!({
+                "kind": "steps", "steps": 17, "locations": [],
+                "ranges": [
+                    {"first": 0, "last": 10, "call": 0},
+                    {"first": 11, "last": 14, "call": 1},
+                    {"first": 15, "last": 16, "call": 0},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn steps_groups_every_step_by_call_and_location() {
+        let mut session = session(vec![contract(ROOT), contract(CALLEE)]);
+        let output = answer(&mut session, "steps");
+        let document = serde_json::to_value(&output).expect("json");
+        assert_eq!(document["kind"], "steps");
+        assert_eq!(document["steps"], 17);
+        let (offset, length) = span("f = a / 100;");
+        assert!(document["locations"]
+            .as_array()
+            .expect("locations")
+            .contains(&json!({
+                "path": "C.sol", "line": 7, "function": "fee", "generated": false,
+                "offset": offset, "length": length,
+            })));
+        let ranges = document["ranges"].as_array().expect("ranges");
+        assert_eq!(
+            ranges[0],
+            json!({"first": 0, "last": 1, "call": 0, "location": 0})
+        );
+        // `fee` ran in call 2, between two runs of `run`, which is call 1.
+        let calls = ranges
+            .iter()
+            .map(|range| range["call"].as_u64().expect("call"))
+            .collect::<Vec<_>>();
+        assert_eq!(calls, [0, 1, 1, 2, 2, 1, 1, 3, 4, 4, 1]);
+        let lines = Renderer::new(false).lines(&output);
+        assert_eq!(lines[0], "Steps: 17 in 11 ranges");
+        assert_eq!(
+            lines[1],
+            format!(" 0-1   #0    C.sol:1  source 0+{}", SOURCE.len())
+        );
+        assert_eq!(
+            lines[5],
+            format!(" 6-7   #2    C.sol:7 in fee  source {offset}+{length}")
+        );
+    }
+
+    #[test]
+    fn every_step_is_where_goto_and_backtrace_say_it_is() {
+        for contracts in [vec![contract(ROOT), contract(CALLEE)], vec![contract(ROOT)]] {
+            let mut session = session(contracts);
+            let Output::Steps {
+                steps,
+                locations,
+                ranges,
+            } = answer(&mut session, "steps")
+            else {
+                panic!("steps answers with its ranges");
+            };
+            let Output::CallTree { calls, .. } = answer(&mut session, "calltree") else {
+                panic!("calltree answers with its calls");
+            };
+            let mut covered = 0;
+            for range in &ranges {
+                assert_eq!(range.first, covered, "the ranges are contiguous");
+                for step in range.first..=range.last {
+                    let stop = match answer(&mut session, &format!("goto {step}")) {
+                        Output::Stop(stop) => stop,
+                        other => panic!("goto {step} answered {other:?}"),
+                    };
+                    assert_eq!(stop.step, step);
+                    let position = range.location.map(|index| &locations[index]);
+                    assert_eq!(position.is_some(), stop.location.is_some(), "step {step}");
+                    if let (Some(position), Some(location)) = (position, &stop.location) {
+                        assert_eq!(
+                            (
+                                &position.path,
+                                position.line,
+                                &position.function,
+                                position.generated
+                            ),
+                            (
+                                &location.path,
+                                location.line,
+                                &location.function,
+                                location.generated
+                            ),
+                            "step {step}"
+                        );
+                        // The exact range is the instruction's own, on that line.
+                        let text = &SOURCE[position.offset as usize..];
+                        assert!(position.length as usize <= text.len());
+                    }
+                    // The call is one of the frames `backtrace` shows at the step, and the
+                    // address a stop without source names is the call's.
+                    let call = &calls[range.call.expect("every step is in a call")];
+                    let frames = session.state().frames();
+                    assert!(
+                        frames
+                            .iter()
+                            .any(|frame| frame.entry_step == call.first_step),
+                        "step {step}"
+                    );
+                    assert!(call.first_step <= step && step <= call.last_step);
+                    if let Some(address) = &stop.address {
+                        assert_eq!(call.address.as_ref(), Some(address), "step {step}");
+                    }
+                }
+                covered = range.last + 1;
+            }
+            assert_eq!(covered, steps);
+        }
+    }
+
+    #[test]
+    fn the_whole_trace_commands_leave_the_current_step_alone() {
+        let mut session = session(vec![contract(ROOT), contract(CALLEE)]);
+        let Some(stop) = session.stop(StopReason::Initial) else {
+            panic!("a trace is loaded");
+        };
+        assert_eq!(stop.step, 0);
+        answer(&mut session, "goto 6");
+        let before = answer(&mut session, "calltree");
+        answer(&mut session, "steps");
+        assert_eq!(session.state().current_step, 6);
+        // The answers are about the trace, not the step: the same from anywhere.
+        answer(&mut session, "goto 15");
+        assert_eq!(answer(&mut session, "calltree"), before);
+        assert_eq!(session.state().current_step, 15);
+    }
+
+    #[test]
+    fn the_whole_trace_commands_need_a_trace() {
+        let mut session = Session::new(DebuggerState::new());
+        for line in ["calltree", "steps"] {
+            let Output::Message { level, text, .. } = answer(&mut session, line) else {
+                panic!("{line} without a trace is a message");
+            };
+            assert_eq!((level, text.as_str()), (Level::Warning, "No trace loaded."));
+        }
+        // Both are in the command table, so `help` lists them and explains them.
+        for line in ["help calltree", "help steps"] {
+            let Output::Help { lines } = answer(&mut session, line) else {
+                panic!("{line} is help");
+            };
+            assert!(lines.len() > 2, "{line}");
+        }
+    }
 }

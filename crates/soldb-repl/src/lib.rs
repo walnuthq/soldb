@@ -31,9 +31,11 @@ pub use command::{
 };
 pub use render::{shorten_hex, Renderer};
 pub use response::{
-    ArgumentInfo, BreakpointEvent, BreakpointInfo, FormatterEvent, FormatterInfo, FrameInfo, Level,
-    ListedLine, LoadedContract, MemoryInfo, MemoryWord, Output, ResourceInfo, SlotInfo, StateInfo,
-    Stop, StopLocation, StopReason, ValueStatus, VariableInfo,
+    ArgumentInfo, BreakpointEvent, BreakpointInfo, CallInfo, CallType, CallValueInfo,
+    EventArgumentInfo, EventInfo, ExitInfo, FormatterEvent, FormatterInfo, FrameInfo, Level,
+    ListedLine, LoadedContract, MemoryInfo, MemoryWord, Output, ResourceInfo, RevertOrigin,
+    SlotInfo, StateInfo, StepPosition, StepRangeInfo, Stop, StopLocation, StopReason, ValueStatus,
+    VariableInfo,
 };
 pub use session::{
     breakpoint_lines, type_command, Session, FRAME_ARGUMENTS_NOTE, FRAME_ARGUMENTS_WARNING,
@@ -41,9 +43,9 @@ pub use session::{
 };
 use soldb_debugger::{
     call_target, check_root_calls, normalize_address, variables_for_step, ChainStorage, Condition,
-    ConditionContext, ContractDebugInfo, DebugVariable, ErrorRegistry, Evaluation, Formatters,
-    Frame, LocalsStatus, ResolvedFunction, ResolvedLine, SourceListing, StepLocation, StepMap,
-    StorageLayout, StorageTape, StorageWords,
+    ConditionContext, ContractDebugInfo, DebugVariable, DecodedEvent, ErrorRegistry, Evaluation,
+    EventEmitter, EventRegistry, Formatters, Frame, LocalsStatus, ResolvedFunction, ResolvedLine,
+    SourceListing, StepLocation, StepMap, StorageLayout, StorageTape, StorageWords,
 };
 
 /// Where a step's variables came from.
@@ -242,6 +244,8 @@ pub struct DebuggerState {
     transient_tape: Option<StorageTape>,
     /// Solidity's own errors and those the loaded contracts declare.
     errors: ErrorRegistry,
+    /// The events the loaded contracts declare.
+    events: EventRegistry,
     /// Something the frontend should tell the user, kept until it does: a breakpoint that
     /// cannot be hit, or a condition that could not be evaluated. Both are silent traps
     /// otherwise.
@@ -262,6 +266,7 @@ impl Default for DebuggerState {
             storage_tape: None,
             transient_tape: None,
             errors: ErrorRegistry::default(),
+            events: EventRegistry::default(),
             note: RefCell::new(None),
             formatters: Formatters::default(),
         }
@@ -291,6 +296,7 @@ impl DebuggerState {
     ) -> SoldbResult<()> {
         check_root_calls(&trace)?;
         self.errors = error_registry(&contracts);
+        self.events = event_registry(&contracts);
         let map = StepMap::new(&trace, contracts);
         let (storage_tape, transient_tape) = StorageTape::persistent_and_transient(&trace, &map);
         self.storage_tape = Some(storage_tape);
@@ -305,6 +311,7 @@ impl DebuggerState {
     /// line and function breakpoints, and source locations in frames.
     pub fn attach_debug_info(&mut self, contracts: Vec<ContractDebugInfo>) {
         self.errors = error_registry(&contracts);
+        self.events = event_registry(&contracts);
         if let Some(trace) = &self.trace {
             let map = StepMap::new(trace, contracts);
             let (storage_tape, transient_tape) = StorageTape::persistent_and_transient(trace, &map);
@@ -375,6 +382,18 @@ impl DebuggerState {
     #[must_use]
     pub fn decode_error(&self, data: &str) -> Option<String> {
         self.errors.decode(data)
+    }
+
+    /// A log decoded as the event its emitter declares with its first topic, or as
+    /// another loaded contract's declaration of it, which then names no contract.
+    #[must_use]
+    pub fn decode_event(
+        &self,
+        emitter: EventEmitter<'_>,
+        topics: &[String],
+        data: &str,
+    ) -> Option<DecodedEvent> {
+        self.events.decode_log_from(emitter, topics, data)
     }
 
     /// The decoded error the `REVERT` at the current step reverts with.
@@ -1063,6 +1082,8 @@ impl DebuggerState {
             | DebuggerCommand::Help(_)
             | DebuggerCommand::Info(_)
             | DebuggerCommand::Backtrace
+            | DebuggerCommand::CallTree
+            | DebuggerCommand::Steps
             | DebuggerCommand::List
             | DebuggerCommand::Memory { .. }
             | DebuggerCommand::Calldata
@@ -1113,6 +1134,23 @@ fn error_registry(contracts: &[ContractDebugInfo]) -> ErrorRegistry {
             .iter()
             .flat_map(|contract| contract.errors.iter().cloned()),
     );
+    registry
+}
+
+/// The events `contracts` declare, each under the name of the contract that declares it.
+fn event_registry(contracts: &[ContractDebugInfo]) -> EventRegistry {
+    let mut registry = EventRegistry::default();
+    for contract in contracts {
+        for event in &contract.events {
+            // Registering only computes the event's topic; one it refused would show
+            // undecoded, as an event no loaded contract declares does.
+            let _ = registry.insert_at(
+                contract.address.as_deref(),
+                Some(contract.name.clone()),
+                event.clone(),
+            );
+        }
+    }
     registry
 }
 
@@ -1169,6 +1207,12 @@ mod tests {
         assert_eq!(DebuggerCommand::parse("finish"), DebuggerCommand::Finish);
         assert_eq!(DebuggerCommand::parse("fin"), DebuggerCommand::Finish);
         assert_eq!(DebuggerCommand::parse("goto 2"), DebuggerCommand::Goto(2));
+        assert_eq!(
+            DebuggerCommand::parse("calltree"),
+            DebuggerCommand::CallTree
+        );
+        assert_eq!(DebuggerCommand::parse("calls"), DebuggerCommand::CallTree);
+        assert_eq!(DebuggerCommand::parse("steps"), DebuggerCommand::Steps);
         assert_eq!(DebuggerCommand::parse("vars"), DebuggerCommand::Vars);
         assert_eq!(DebuggerCommand::parse("LOCALS"), DebuggerCommand::Vars);
         assert_eq!(

@@ -38,10 +38,10 @@ soldb run out/Counter.bin "increment(uint256)" 4 --ethdebug-dir 0x5fbd…:Counte
 ```
 
 With `--json`, every answer is one JSON object per line, tagged by `kind` (`stop`,
-`variables`, `variable`, `backtrace`, `stack`, `memory`, `storage`, `transient_storage`,
-`return_data`, `breakpoint`, `message`, …), with the same fields the text shows and the
-raw words alongside the decoded values, so a tool or an agent reads the session instead
-of scraping it:
+`variables`, `variable`, `backtrace`, `call_tree`, `steps`, `stack`, `memory`, `storage`,
+`transient_storage`, `return_data`, `breakpoint`, `message`, …), with the same fields the
+text shows and the raw words alongside the decoded values, so a tool or an agent reads
+the session instead of scraping it:
 
 ```console
 soldb run out/Counter.bin "increment(uint256)" 4 --ethdebug-dir … -x 'break Counter.sol:12' -x continue -x vars --batch --json
@@ -50,6 +50,10 @@ soldb run out/Counter.bin "increment(uint256)" 4 --ethdebug-dir … -x 'break Co
 {"kind":"stop","reason":"breakpoint","id":1,"label":"Counter.sol:12","step":767,…}
 {"kind":"variables","warning":"local variables are inferred …","pc":717,"locals":[{"name":"amount","ty":"uint256","value":"4","raw":"0x…04","status":"decoded","place":"stack+2"}],"state":{"status":"variables","variables":[…]}}
 ```
+
+A tool that wants the whole run rather than one step asks for it once: `calltree`
+answers with every call of the trace and `steps` with the call and the source location
+of every step, so nothing has to be rebuilt by visiting each step in turn.
 
 Colors are used only on a terminal (`NO_COLOR` turns them off, `CLICOLOR_FORCE` on).
 
@@ -443,6 +447,148 @@ active, so recursion and mutual recursion count, and the return address is read 
 stack at the call, so the jump that lands there is the return even when it lands in the
 same function. Otherwise, the function a span lands in: one that is not on the stack is
 entered, one that is on the stack is returned to.
+
+### `calltree`
+
+Alias: `calls`
+
+Print every call of the trace, each under the call that made it, in the order they were
+entered. It answers for the whole run whatever the current step, and does not move it.
+
+```text
+soldb> calltree
+#0 Vault::deposit(uint256 amount = 600, uint256 age = 1) [call] at CallTree.sol:53 (0x5fbd…0aa3)  steps 0-1993
+  #1 deposit(uint256 amount = 600, uint256 age = 1) [internal] at CallTree.sol:53  steps 133-1945
+    #2 Oracle::price(uint256 age = 1) [staticcall] at CallTree.sol:22 (0xa16e…d2be)  steps 270-944
+      #3 price(uint256 age = 1) [internal] at CallTree.sol:22  steps 355-896
+        #4 Feed::latest(uint256 age = 1) [staticcall] at CallTree.sol:8 (0x8ff3…f77b)  steps 492-707
+          #5 latest(uint256 age = 1) [internal] at CallTree.sol:8  steps 575-659
+            ← return (uint256 = 2)
+          ← return (uint256 = 2)
+        ← return (uint256 = 6)
+      ← return (uint256 = 6)
+    #6 _shares(uint256 amount = 600, uint256 price = 6) [internal] at CallTree.sol:64  steps 1058-1100
+      ← return (uint256 = 100)
+    #7 Accounting::book(uint256 shares = 100) [delegatecall] at CallTree.sol:34 (0xb7a5…d968)  steps 1270-1700
+      #8 book(uint256 shares = 100) [internal] at CallTree.sol:34  steps 1355-1652
+        Accounting::Booked(who = 0xf39f…2266, shares = 100) [event]  step 1616
+        ← return (uint256 = 100)
+      ← return (uint256 = 100)
+    #9 0x000000000000000000000000000000000000dead [call, no code]  step 1911
+    ← return (uint256 shares = 100)
+  ← return (uint256 shares = 100)
+```
+
+(Addresses are shortened here; the command prints them whole.)
+
+The calls are the ones the `Call Stack:` block of a summary shows, read from the trace the
+same way, and each frame is the one `backtrace` shows at any step inside it. The number is
+the call's index, which is what `steps` refers to. It is not the number the summary
+prints: the summary shows an external call and the function its calldata selected on one
+line, and here they are two calls, the second under the first, because they are two
+frames with different steps.
+
+What is in brackets says what a call is:
+
+- `call`, `staticcall`, `delegatecall`, `callcode`, `create`, `create2`: the EVM entered
+  it, with that instruction or as the transaction itself. `no code` marks a call into an
+  account that ran no code, such as a precompile or an address without a contract: it has
+  no steps of its own, and its one step is the call instruction, which belongs to its
+  caller. A top-level call whose kind the trace records shows it too, as `call, setup`.
+- `internal`: a Solidity function a jump called, or the one an external call's calldata
+  selected.
+- `modifier`: a modifier, which runs in line around the function that names it.
+- `inlined`: code of a function the compiler laid out in line in its caller. It is not a
+  call. It is listed once in the frame it ran in, with no steps, no arguments, and no
+  end, because the recording has none of them.
+
+An external call's arguments are decoded from its calldata against the function it
+selected, and its return values from its return data. A function's arguments are the ones
+`backtrace` shows for its frame, and its return values are read off its caller's stack
+where the stack heights around the call prove them. A value the recording does not prove
+is not guessed: the parameter is listed with its type and name and no value. Values are
+shown as the summary shows them; the `type format` rules of the session do not apply.
+
+A call ends with `← return`, `← revert` and the decoded error, `← failed:` and what the
+backend named, or a note that the recording ends inside it. A function that did not
+return to its caller has no end of its own: it ended with the external call it ran in.
+When the transaction failed, `← revert started here` marks the innermost call whose
+revert was passed up unchanged to the top. Events are listed in the frame that emitted
+them, decoded when a loaded contract's ABI declares them, and marked `(reverted)` when a
+revert undid them.
+
+Without debug info a call is named by its address and the selector it was called with,
+and has no arguments:
+
+```text
+#0 0x5fbdb2315678afecb367f032d93f642f64180aa3::0xe2bbb158 [call]  steps 0-1993
+  #1 0xa16e02e87b7454126e5e10d957a927a7f5b5d2be::0x26a49e37 [staticcall]  steps 270-944
+```
+
+With `--json` the answer is one `call_tree` object. Each entry of `calls` has its `index`
+and its `parent`'s (absent for a top-level call), `first_step` and `last_step`,
+`call_type` (the names above), `address`, and when they are known `contract`, `function`,
+and `declared` (where the function is declared, as `path:line`). An external call also has
+`selector`, `input`, `value` (absent for a `delegatecall` or a `staticcall`, which carry
+none of their own), and `selected`, the index of the function its calldata selected.
+`arguments` and `returns` list `name`, `ty`, `value`, and `status`: `decoded`, `raw` for a
+word shown as recorded because its type is not decoded, or `unavailable`, with no `value`.
+`exit` is tagged by `status` (`returned`, `reverted`, `failed`, `unfinished`) and carries
+the `data`, and for a revert the `decoded` error. `events` lists what the call emitted
+itself: `step`, `address`, `topics`, `data`, `reverted`, and when decoded `name`,
+`contract`, `signature`, and `arguments`. Beside `calls`, `revert_origin` gives the `step`
+a failed transaction's revert started at, the `call` it is in, and its `location`, and
+`unplaced_events` lists logs the backend reported that the recording places in no call.
+
+```console
+soldb run out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir … -x calltree --batch --json
+…
+{"kind":"call_tree","calls":[{"index":0,"first_step":0,"last_step":1993,"call_type":"call","address":"0x5fbd…","contract":"Vault","function":"deposit","declared":"CallTree.sol:53","selector":"0xe2bbb158","selected":1,"value":"0x0","input":"0xe2bbb158…","arguments":[{"name":"amount","ty":"uint256","value":"600","status":"decoded"},{"name":"age","ty":"uint256","value":"1","status":"decoded"}],"returns":[{"name":"shares","ty":"uint256","value":"100","status":"decoded"}],"exit":{"status":"returned","data":"0x…64"}},…]}
+```
+
+### `steps`
+
+Print the call and the source location of every step of the trace, in runs of consecutive
+steps that share both. Like `calltree`, it answers for the whole run whatever the current
+step, and does not move it.
+
+```text
+soldb> steps
+Steps: 1994 in 178 ranges
+   0-132   #0    CallTree.sol:43  source 1146+788
+ 133-133   #1    CallTree.sol:53 in deposit  source 1371+437
+ 134-135   #1    CallTree.sol:54 in deposit  source 1477+17
+ 136-136   #1    CallTree.sol:53 in deposit  source 1371+437
+ 137-139   #1    CallTree.sol:53 in deposit  source 1435+14
+ 140-143   #1    CallTree.sol:53 in deposit  source 1435+14  (compiler-generated code for this line)
+…
+```
+
+Each line is a range of steps, the call they ran in as `calltree` numbers it, and where
+they are: the path, the line, and the function a stop at any of those steps reports — it
+is what `goto <step>` prints for each of them — then the exact range of the source the
+instruction was compiled from, as its byte offset and length in that file, for a tool
+that highlights an expression rather than a line. Compiler-generated code is attributed
+to the statement it runs for, as at a stop, and says so. Steps in code without debug info
+show `no source` and still name their call, whose address says where they ran.
+
+A step's call is the innermost one whose steps include it. The call instruction into an
+account without code is a step of the caller, and code the compiler laid out in line
+belongs to the frame it runs in, so neither a `no code` call nor an `inlined` entry of
+the tree is ever a step's call.
+
+With `--json` the answer is one `steps` object: `steps` is how many the trace has,
+`ranges` covers every one of them in order, each with `first`, `last`, `call`, and
+`location`, an index into `locations`, absent for steps without source. A location is
+listed once however often the run comes back to it, so a loop of a hundred thousand
+steps costs a range per visit and nothing more. Each has `path`, `line`, `function` when
+the step is inside one, `generated`, `offset`, and `length`.
+
+```console
+soldb run out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir … -x steps --batch --json
+…
+{"kind":"steps","steps":1994,"locations":[{"path":"CallTree.sol","line":43,"generated":false,"offset":1146,"length":788},{"path":"CallTree.sol","line":53,"function":"deposit","generated":false,"offset":1371,"length":437},…],"ranges":[{"first":0,"last":132,"call":0,"location":0},{"first":133,"last":133,"call":1,"location":1},…]}
+```
 
 ### `list`
 

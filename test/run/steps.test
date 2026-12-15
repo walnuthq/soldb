@@ -1,0 +1,63 @@
+# `steps` answers with the call and the source location of every step at once, in runs
+# of consecutive steps that share both, whatever the current step. No node.
+# REQUIRES: soldb
+# RUN: %soldb compile %S/../examples/CallTree.sol -o %t.out --solc %{solc_path} > /dev/null 2>&1
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -x 'goto 40' -x steps -x 'goto 40' --batch 2>&1 | FileCheck --check-prefix=TEXT %s
+
+# One line a range: the steps, the call as `calltree` numbers it, the line and function
+# a stop there reports, and the exact source range as offset+length. The dispatcher is
+# the external call's own code; the function it selected is the next call.
+# TEXT: (step 40/[[LAST:[0-9]+]],
+# TEXT: Steps: {{[0-9]+}} in {{[0-9]+}} ranges
+# TEXT-NEXT: {{^ *}}0-{{[0-9]+ +}}#0    {{.*}}CallTree.sol:43  source {{[0-9]+}}+{{[0-9]+$}}
+# TEXT-NEXT: #1    {{.*}}CallTree.sol:53 in deposit  source
+# TEXT: #3    {{.*}}CallTree.sol:23 in price  source
+# TEXT: #5    {{.*}}CallTree.sol:{{9|10}} in latest  source
+# TEXT: #6    {{.*}}CallTree.sol:65 in _shares  source
+# TEXT: #8    {{.*}}CallTree.sol:35 in book  source
+# Compiler-generated code is attributed to the statement it runs for, and says so.
+# TEXT: (compiler-generated code for this line)
+# The last range ends at the last step, and asking did not move.
+# TEXT: -[[LAST]] {{ *}}#0
+# TEXT-NEXT: (step 40/[[LAST]],
+
+# As JSON it is one `steps` answer. The ranges are contiguous and cover every step, each
+# names a call of the tree, and a location is listed once however often it is run.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -x steps -x calltree --batch --json > %t.json
+# RUN: jq -c 'select(.kind == "steps") | {first: .ranges[0].first, covered: (([.ranges[] | .last - .first + 1] | add) == .steps), contiguous: ([range(1; .ranges | length) as $i | .ranges[$i].first == .ranges[$i - 1].last + 1] | all), unique: ((.locations | unique | length) == (.locations | length)), calls: ([.ranges[].call] | unique)}' %t.json | FileCheck --check-prefix=COVER %s
+
+# COVER: {"first":0,"covered":true,"contiguous":true,"unique":true,"calls":[0,1,2,3,4,5,6,7,8]}
+
+# A location is what a stop reports, with the range of the source it was compiled from.
+# RUN: jq -c 'select(.kind == "steps") | .locations[] | select(.function == "_shares" and .line == 65) | keys' %t.json | FileCheck --check-prefix=KEYS %s
+# KEYS: ["function","generated","length","line","offset","path"]
+
+# The call instruction into an account without code is a step of the caller: call 9 of
+# the tree has no steps of its own, and its one step is in a range of call 1.
+# RUN: jq -c -s '(map(select(.kind == "call_tree"))[0].calls[9]) as $leaf | map(select(.kind == "steps"))[0].ranges[] | select(.first <= $leaf.first_step and $leaf.first_step <= .last) | [$leaf.codeless, .call]' %t.json | FileCheck --check-prefix=LEAF %s
+# LEAF: [true,1]
+
+# Every step is in the call the tree gives it: inside that call's steps.
+# RUN: jq -c -s '(map(select(.kind == "call_tree"))[0].calls) as $calls | [map(select(.kind == "steps"))[0].ranges[] | $calls[.call] as $call | $call.first_step <= .first and .last <= $call.last_step] | all' %t.json | FileCheck --check-prefix=INSIDE %s
+# INSIDE: true
+
+# The position of every step is the one `goto` reports for it: the path, the line, the
+# function, and whether the code is compiler-generated. Steps past the end are refused,
+# so asking for more than there are checks them all, the first stop included.
+# RUN: (echo steps; seq 0 3000 | sed 's/^/goto /') | %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out --ethdebug-dir 0xa16E02E87b7454126E5E10d957A927A7F5B5d2be:Oracle:%t.out --ethdebug-dir 0x8Ff3801288a85ea261E4277d44E1131Ea736F77B:Feed:%t.out --ethdebug-dir 0xB7A5bd0345EF1Cc5E66bf61BdeC17D2461fBd968:Accounting:%t.out -i --json | jq -c -s '(map(select(.kind == "steps"))[0]) as $s | [.[] | select(.kind == "stop") | . as $stop | ($s.ranges[] | select(.first <= $stop.step and $stop.step <= .last)) as $range | (if $range.location == null then null else ($s.locations[$range.location] | {path, line, function, generated}) end) == ($stop.location | if . == null then null else {path, line, function, generated} end)] | {every_step: (length == $s.steps + 1), agree: all}' | FileCheck --check-prefix=GOTO %s
+
+# GOTO: {"every_step":true,"agree":true}
+
+# The same holds where only one contract has debug info: the steps of the others have a
+# call and no location, as a stop there has none.
+# RUN: (echo steps; seq 0 3000 | sed 's/^/goto /') | %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 --ethdebug-dir 0x5FbDB2315678afecB367f032d93F642f64180aa3:Vault:%t.out -i --json | jq -c -s '(map(select(.kind == "steps"))[0]) as $s | [.[] | select(.kind == "stop") | . as $stop | ($s.ranges[] | select(.first <= $stop.step and $stop.step <= .last)) as $range | (if $range.location == null then null else ($s.locations[$range.location] | {path, line, function, generated}) end) == ($stop.location | if . == null then null else {path, line, function, generated} end)] | {every_step: (length == $s.steps + 1), agree: all, without_source: ([$s.ranges[] | select(.location == null)] | length > 0)}' | FileCheck --check-prefix=GOTO-PARTIAL %s
+
+# GOTO-PARTIAL: {"every_step":true,"agree":true,"without_source":true}
+
+# With no debug info at all there are no locations, and every step still has its call.
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 -x steps --batch --json | jq -c 'select(.kind == "steps") | [.locations, [.ranges[] | [.call, .location]]]' | FileCheck --check-prefix=BARE %s
+# BARE: {{\[\[\],\[\[0,null\],\[1,null\],\[2,null\],\[1,null\],\[0,null\],\[3,null\],\[0,null\]\]\]}}
+# RUN: %soldb run %t.out/Vault.bin "deposit(uint256,uint256)" 600 1 -x steps --batch 2>&1 | FileCheck --check-prefix=BARE-TEXT %s
+# BARE-TEXT: Steps: {{[0-9]+}} in 7 ranges
+# BARE-TEXT-NEXT: {{^ *}}0-{{[0-9]+ +}}#0    no source
+# BARE-TEXT-NEXT: #1    no source

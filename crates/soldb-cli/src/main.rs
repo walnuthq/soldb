@@ -32,7 +32,8 @@ use soldb_core::{
     encode_hex, opcode, EvmWord, ExecutionLog, SoldbResult, StepView, TransactionTrace,
 };
 use soldb_debugger::{
-    CachedChain, ChainRead, ChainStorage, ContractDebugInfo, SourceFunction, SourceParam, StepMap,
+    decode_calldata_word, CachedChain, ChainRead, ChainStorage, ContractDebugInfo, SourceFunction,
+    SourceParam, StepMap,
 };
 use soldb_ethdebug::{
     encode_function_call, event_abis, find_ethdebug_metadata, function_selector, load_abi,
@@ -2664,7 +2665,8 @@ impl TraceSourceIndex {
         .with_code_hash(spec.code_hash.as_deref())
         .with_storage_layout(program.storage_layout)
         .with_transient_storage_layout(program.transient_storage_layout)
-        .with_errors(program.errors);
+        .with_errors(program.errors)
+        .with_events(program.events);
         Ok(Some(Self {
             spec: spec.clone(),
             resources: program.resources,
@@ -2914,116 +2916,6 @@ fn selector_hex(selector: [u8; 4]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<Vec<_>>()
         .join("")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DecodedWord {
-    value: String,
-    raw: bool,
-}
-
-fn decode_calldata_word(calldata: &str, index: usize, ty: &str) -> Option<DecodedWord> {
-    let data = calldata.trim_start_matches("0x");
-    let start = 8 + index * 64;
-    let word = data.get(start..start + 64)?;
-    if let Some(dynamic) = decode_dynamic_argument(data, word, ty) {
-        return Some(dynamic);
-    }
-    decode_static_word(word, ty).map_or_else(
-        || {
-            Some(DecodedWord {
-                value: format!("0x{}", word.to_ascii_lowercase()),
-                raw: true,
-            })
-        },
-        |value| Some(DecodedWord { value, raw: false }),
-    )
-}
-
-/// A `string`, `bytes`, or dynamic array argument, whose head word is the offset of its
-/// data: the text, the bytes, or the element count.
-fn decode_dynamic_argument(data: &str, head: &str, ty: &str) -> Option<DecodedWord> {
-    let ty = ty.trim();
-    if ty != "string" && ty != "bytes" && !ty.ends_with("[]") {
-        return None;
-    }
-    let offset = usize::from_str_radix(head.trim_start_matches('0'), 16)
-        .ok()
-        .or_else(|| head.bytes().all(|byte| byte == b'0').then_some(0))?;
-    let length_start = 8 + offset * 2;
-    let length = usize::from_str_radix(
-        data.get(length_start..length_start + 64)?
-            .trim_start_matches('0'),
-        16,
-    )
-    .ok()
-    .or_else(|| {
-        data.get(length_start..length_start + 64)?
-            .bytes()
-            .all(|byte| byte == b'0')
-            .then_some(0)
-    })?;
-    if ty.ends_with("[]") {
-        return Some(DecodedWord {
-            value: format!("[{length} element(s)]"),
-            raw: false,
-        });
-    }
-    let hex = data.get(length_start + 64..length_start + 64 + length * 2)?;
-    let bytes = (0..length)
-        .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if ty == "string" {
-        if let Ok(text) = String::from_utf8(bytes.clone()) {
-            if text.chars().all(|character| !character.is_control()) {
-                return Some(DecodedWord {
-                    value: text,
-                    raw: false,
-                });
-            }
-        }
-    }
-    Some(DecodedWord {
-        value: format!(
-            "0x{}",
-            bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        ),
-        raw: false,
-    })
-}
-
-fn decode_static_word(word: &str, ty: &str) -> Option<String> {
-    let ty = ty.trim();
-    if ty.starts_with("uint") {
-        return Some(format_uint_word(word));
-    }
-    if ty == "address" {
-        return Some(format!("0x{}", &word[word.len().saturating_sub(40)..]).to_ascii_lowercase());
-    }
-    if ty == "bool" {
-        return Some((word.trim_start_matches('0') == "1").to_string());
-    }
-    if ty == "bytes32" {
-        return Some(format!("0x{}", word.to_ascii_lowercase()));
-    }
-    None
-}
-
-fn format_uint_word(word: &str) -> String {
-    let trimmed = word.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return "0".to_owned();
-    }
-    if trimmed.len() <= 32 {
-        return u128::from_str_radix(trimmed, 16)
-            .map(|value| value.to_string())
-            .unwrap_or_else(|_| format!("0x{}", trimmed.to_ascii_lowercase()));
-    }
-    format!("0x{}", trimmed.to_ascii_lowercase())
 }
 
 fn format_source_prototype(name: &str, params: &[SourceParam]) -> String {
@@ -4894,44 +4786,9 @@ contract Counter {
     }
 
     #[test]
-    fn decoded_word_helpers_keep_raw_fallbacks() {
-        let raw = "0xabcdef120000000000000000000000000000000000000000000000000000000000000020";
-        let word = decode_calldata_word(raw, 0, "string").expect("raw word");
-        assert!(word.raw);
-        assert_eq!(
-            word.value,
-            "0x0000000000000000000000000000000000000000000000000000000000000020"
-        );
-        assert_eq!(
-            decode_static_word(
-                "0000000000000000000000000000000000000000000000000000000000000001",
-                "bool"
-            )
-            .as_deref(),
-            Some("true")
-        );
-        assert_eq!(
-            decode_static_word(
-                "000000000000000000000000000000000000000000000000000000000000002a",
-                "uint256"
-            )
-            .as_deref(),
-            Some("42")
-        );
-        assert_eq!(
-            decode_static_word(
-                "000000000000000000000000000000000000000000000000000000000000002a",
-                "bytes32"
-            )
-            .as_deref(),
-            Some("0x000000000000000000000000000000000000000000000000000000000000002a")
-        );
+    fn selectors_are_read_from_calldata_and_written_as_hex() {
         assert!(selector_from_calldata("0xxyz").is_none());
         assert_eq!(selector_hex([0xab, 0xcd, 0xef, 0x12]), "abcdef12");
-        assert_eq!(
-            format_uint_word(&"f".repeat(64)),
-            format!("0x{}", "f".repeat(64))
-        );
     }
 
     #[test]

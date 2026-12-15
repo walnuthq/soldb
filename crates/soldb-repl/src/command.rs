@@ -48,6 +48,10 @@ pub enum DebuggerCommand {
     Info(DebuggerInfoCommand),
     /// The call structure at the current step.
     Backtrace,
+    /// Every call of the trace, whatever the current step.
+    CallTree,
+    /// The call and the source location of every step, whatever the current step.
+    Steps,
     /// The source around the current step.
     List,
     /// Memory at the current step, optionally one range of it.
@@ -304,6 +308,36 @@ pub const COMMANDS: &[CommandSpec] = &[
         group: CommandGroup::Inspection,
     },
     CommandSpec {
+        name: "calltree",
+        aliases: &["calls"],
+        usage: "calltree",
+        summary: "every call of the trace, nested under its caller, with arguments and results",
+        details: &[
+            "The whole run, whatever the current step, which does not move: the external",
+            "calls, the functions and modifiers that ran in them, and the functions the",
+            "compiler laid out in line. Each call shows its number, what it is, what it was",
+            "passed, the steps it spans, the events it emitted, and what it returned or",
+            "reverted with; a failed transaction shows where its revert started. A value the",
+            "recording does not prove is left out, never guessed. Without debug info a call",
+            "is named by its address and selector. The frames are the ones `backtrace` shows",
+            "at any step inside them.",
+        ],
+        group: CommandGroup::Inspection,
+    },
+    CommandSpec {
+        name: "steps",
+        aliases: &[],
+        usage: "steps",
+        summary: "the call and the source location of every step, in ranges",
+        details: &[
+            "Every step of the trace, whatever the current step, which does not move, in",
+            "runs of consecutive steps that share a call and a location. The call is the",
+            "number `calltree` gives it; the location is the one a stop at the step reports,",
+            "with the exact source range the instruction was compiled from.",
+        ],
+        group: CommandGroup::Inspection,
+    },
+    CommandSpec {
         name: "list",
         aliases: &["l"],
         usage: "list",
@@ -503,6 +537,8 @@ impl DebuggerCommand {
             "vars" => Self::Vars,
             "print" => Self::Print(rest),
             "backtrace" => Self::Backtrace,
+            "calltree" => Self::CallTree,
+            "steps" => Self::Steps,
             "list" => Self::List,
             "memory" => parse_memory_command(&rest).unwrap_or_else(unknown),
             "calldata" => Self::Calldata,

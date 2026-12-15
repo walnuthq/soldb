@@ -33,6 +33,7 @@
 
 mod calls;
 mod logs;
+mod tree;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -41,7 +42,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use soldb_core::{opcode, EvmWord, StepView, TransactionTrace};
 use soldb_ethdebug::{
-    function_selector, parse_path, CodeGenerator, ErrorAbi, EthdebugInfo, FunctionExit,
+    function_selector, parse_path, CodeGenerator, ErrorAbi, EthdebugInfo, EventAbi, FunctionExit,
     Instruction, PathSegment, SourceLocation, StorageLayout,
 };
 
@@ -59,6 +60,7 @@ use crate::{
 
 pub use calls::{CallExit, CallNode};
 pub use logs::PlacedLog;
+pub use tree::{innermost_call, CallDetails, CallKind, CallTree, CallValue, StepRange, StepRanges};
 
 /// The warning a frontend shows once when it presents inferred local variables.
 pub const INFERRED_LOCALS_WARNING: &str = "local variables are inferred from the legacy source \
@@ -95,6 +97,8 @@ pub struct ContractDebugInfo {
     pub transient_storage_layout: Option<StorageLayout>,
     /// The errors its ABI declares, which revert data is decoded against.
     pub errors: Vec<ErrorAbi>,
+    /// The events its ABI declares, which logs are decoded against.
+    pub events: Vec<EventAbi>,
     /// Which code generator produced the program, when the artifact or the host says.
     /// Decides whether local variables can be inferred from the stack; see
     /// [`StepMap::locals_at`].
@@ -352,6 +356,7 @@ impl ContractDebugInfo {
             storage_layout: None,
             transient_storage_layout: None,
             errors: Vec::new(),
+            events: Vec::new(),
             code_generator: None,
             language: main_language.name(),
             line_starts,
@@ -466,6 +471,13 @@ impl ContractDebugInfo {
     #[must_use]
     pub fn with_errors(mut self, errors: Vec<ErrorAbi>) -> Self {
         self.errors = errors;
+        self
+    }
+
+    /// Attaches the events the contract's ABI declares, so the logs of a run are decoded.
+    #[must_use]
+    pub fn with_events(mut self, events: Vec<EventAbi>) -> Self {
+        self.events = events;
         self
     }
 
@@ -802,7 +814,7 @@ pub struct SourceListing {
     pub lines: Vec<(u64, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct LocationRef {
     key: LineKey,
     offset: u64,

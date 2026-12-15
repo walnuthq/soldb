@@ -1,0 +1,39 @@
+# `calltree` and `steps` on a transaction a node traced: the calls are the ones the
+# summary's `Call Stack:` block shows, an argument the trace does not prove has no value,
+# and both backends answer the same.
+# REQUIRES: soldb
+# RUN: %soldb trace %{test_tx} --ethdebug-dir %{contract_address}:TestContract:%{ethdebug_dir} --rpc %{rpc_url} -x calltree -x steps --batch 2>&1 | FileCheck --strict-whitespace %s
+
+# CHECK: {{^}}#0 TestContract::increment(uint256 amount = 4) [call] at {{.*}}TestContract.sol:23 ({{0x[0-9a-f]+}})  steps 0-[[LAST:[0-9]+]]
+# CHECK-NEXT: {{^}}  #1 increment(uint256 amount = 4) [internal] at {{.*}}TestContract.sol:23  steps
+# CHECK-NEXT: {{^}}    #2 increment2(uint256 amount = 4) [internal] at {{.*}}TestContract.sol:39  steps
+# One external one-parameter call cannot prove where two parameters sit, so `increment3`
+# is listed with its declaration, as the summary lists it, and no values.
+# CHECK-NEXT: {{^}}      #3 increment3(uint256 amount, uint256 amount2) [internal] at {{.*}}TestContract.sol:54  steps
+# CHECK-NEXT: {{^}}        TestContract::CounterIncremented(newValue = {{[0-9]+}}) [event]  step
+# CHECK-NEXT: {{^}}      TestContract::CounterIncremented(newValue = {{[0-9]+}}) [event]  step
+# CHECK-NEXT: {{^}}    TestContract::CounterIncremented(newValue = {{[0-9]+}}) [event]  step
+# CHECK-NEXT: Steps: {{[0-9]+}} in {{[0-9]+}} ranges
+# CHECK-NEXT: {{^ *}}0-{{[0-9]+ +}}#0    {{.*}}TestContract.sol:8  source
+# CHECK: #3    {{.*}}TestContract.sol:{{[0-9]+}} in increment3  source
+# CHECK: -[[LAST]] {{ *}}#0
+
+# RUN: %soldb trace %{test_tx} --ethdebug-dir %{contract_address}:TestContract:%{ethdebug_dir} --rpc %{rpc_url} 2>&1 | FileCheck --check-prefix=SUMMARY %s
+
+# SUMMARY: #1 increment(uint256 amount = 4) at {{.*}}TestContract.sol:23
+# SUMMARY-NEXT:   #2 increment2(uint256 amount = 4) [internal] at {{.*}}TestContract.sol:39
+# SUMMARY-NEXT:     #3 increment3(uint256 amount, uint256 amount2) [internal] at {{.*}}TestContract.sol:54
+
+# As JSON, the unproven arguments say so rather than carry a guess.
+# RUN: %soldb trace %{test_tx} --ethdebug-dir %{contract_address}:TestContract:%{ethdebug_dir} --rpc %{rpc_url} --backend debug-rpc -x calltree -x steps --batch --json > %t.debug-rpc.json
+# RUN: jq -c 'select(.kind == "call_tree") | .calls[3] | {function, call_type, arguments, events: [.events[] | {name, reverted}]}' %t.debug-rpc.json | FileCheck --check-prefix=UNPROVEN %s
+
+# UNPROVEN: {"function":"increment3","call_type":"internal","arguments":[{"name":"amount","ty":"uint256","status":"unavailable"},{"name":"amount2","ty":"uint256","status":"unavailable"}],"events":[{"name":"CounterIncremented","reverted":false}]}
+
+# The node's own trace and the local replay of the same transaction answer alike.
+# RUN: %soldb trace %{test_tx} --ethdebug-dir %{contract_address}:TestContract:%{ethdebug_dir} --rpc %{rpc_url} --backend replay -x calltree -x steps --batch --json > %t.replay.json
+# RUN: jq -c 'select(.kind == "call_tree" or .kind == "steps")' %t.debug-rpc.json > %t.debug-rpc.answers
+# RUN: jq -c 'select(.kind == "call_tree" or .kind == "steps")' %t.replay.json > %t.replay.answers
+# RUN: diff %t.debug-rpc.answers %t.replay.answers
+# RUN: jq -c -s 'map(.kind)' %t.replay.answers | FileCheck --check-prefix=BOTH %s
+# BOTH: ["call_tree","steps"]
