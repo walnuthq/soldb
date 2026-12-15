@@ -75,6 +75,8 @@ fn decode_dynamic_argument(data: &str, head: &str, ty: &str) -> Option<DecodedWo
         });
     }
     let hex = data.get(length_end..length_end.checked_add(length.checked_mul(2)?)?)?;
+    // A pair that is not two hex digits makes the whole argument undecoded: the caller
+    // shows the head word as recorded instead of bytes the calldata does not hold.
     let bytes = hex
         .as_bytes()
         .chunks(2)
