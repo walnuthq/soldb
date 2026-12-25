@@ -752,15 +752,15 @@ impl Formatters {
                 contract,
             } => {
                 let cannot = |reason: String| format!("Cannot add the {}: {reason}", kind.noun());
-                let matcher = Matcher::new(types, vars, contract).map_err(&cannot)?;
+                let matcher = Matcher::new(types, vars, contract).map_err(cannot)?;
                 let (id, label) = match kind {
                     FormatterKind::Format => {
-                        let format = ValueFormat::parse(&rule).map_err(&cannot)?;
+                        let format = ValueFormat::parse(&rule).map_err(cannot)?;
                         let rule = self.add_format(format, matcher);
                         (rule.id, rule.label())
                     }
                     FormatterKind::Summary => {
-                        let summary = Summary::parse(&rule).map_err(&cannot)?;
+                        let summary = Summary::parse(&rule).map_err(cannot)?;
                         let rule = self.add_summary(summary, matcher);
                         (rule.id, rule.label())
                     }
